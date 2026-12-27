@@ -23,8 +23,9 @@
 |---|---:|---:|---:|---:|
 | **Standard 10-step desktop/web task** *(UIA + batching + local auto-relocation)* | 45,935 – 76,875 | **3,132** | **93.2% – 95.9%** | ~26.5s → **~4.7s** |
 | **Visual / popup 10-step task** *(Hybrid UIA + 1 on-demand `capture_screen` JPEG)* | 45,935 – 76,875 | **4,017** | **91.3% – 94.8%** | ~26.5s → **~7.1s** |
-| **Excel workbook (formulas + chart) / Organize 30 files** *(25 GUI clicks vs 1 call)* | 172,310 – 451,875 | **770** | **99.55% – 99.83%** | ~66.0s → **~2.4s** |
+| **Complex Excel / Word / Organize 30 files** *(25 GUI clicks vs 1 call)* | 172,310 – 451,875 | **770** | **99.55% – 99.83%** | ~66.0s → **~2.4s** |
 | **Repeated task via Local Skill Cache / Fast-Path** | 22,875 | **0** | **100%** | ~15.9s → **~0.35s** |
+| **Live GitHub Repo Creation (Opera, 9 actions)** *(see [BENCHMARK_RESULTS.md](benchmarks/BENCHMARK_RESULTS.md))* | 40,000 – 62,500 | **6,300 – 10,230** | **74% – 90%** | Real-time on screen |
 
 ## Quick Start
 
