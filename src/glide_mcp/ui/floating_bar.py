@@ -1,0 +1,952 @@
+"""Compact circular floating pop-up orb & expandable chat pill for Glide MCP.
+
+UX design:
+- Sits cleanly at bottom-center of the screen as a sleek 48x48 circular orb (freely draggable).
+- Click the circular orb -> expands into a compact dark pill chat box (448x46) with:
+  - Left '+' optional quick window-focus menu
+  - Clickable ACT / TEACH mode badge
+  - Text input box + circular Send (↑) button (no voice icons)
+  - Top-right '×' close badge
+- As soon as you send a command (or the MCP agent starts executing a task), it
+  automatically collapses back into the small circular orb so it never blocks your screen!
+- Right-click the orb for quick menu (Expand / Switch Mode / Stop).
+"""
+
+from __future__ import annotations
+
+import argparse
+import sys
+import threading
+from typing import Any
+
+from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtWidgets import (
+    QApplication,
+    QFrame,
+    QGraphicsDropShadowEffect,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMenu,
+    QPushButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from glide_mcp.bootstrap import ensure_ollama_ready
+from glide_mcp.config import GlideConfig
+from glide_mcp.executor.batch import BatchExecutor
+from glide_mcp.executor.direct_agent import DirectOnScreenAgent
+from glide_mcp.ipc import LocalIPCClient
+from glide_mcp.memory.local_llm import DeterministicBackend, LocalLLMBackend, OllamaBackend
+from glide_mcp.models import SessionMode, TeachStep, UISnapshot, WindowInfo
+from glide_mcp.perception.uia import extract_uia_snapshot
+from glide_mcp.perception.windows import get_foreground_window, list_visible_windows
+from glide_mcp.security import SecurityPolicyEngine
+
+
+class _CircularOrbButton(QWidget):
+    """Compact 38x38 dark circular floating orb with drag-vs-click detection and pulse ring."""
+
+    clicked = Signal()
+    context_menu_requested = Signal(QPoint)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(38, 38)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._mode = SessionMode.ACT
+        self._executing = False
+        self._hovered = False
+        self._pulse_phase = 0
+        self._press_global: QPoint | None = None
+        self._dragged = False
+        self.setToolTip("glideX — Click to open command box, drag to move, right-click for menu")
+
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(90)
+        self._pulse_timer.timeout.connect(self._tick_pulse)
+
+    def set_state(self, mode: SessionMode, executing: bool) -> None:
+        self._mode = mode
+        self._executing = executing
+        if executing:
+            if not self._pulse_timer.isActive():
+                self._pulse_timer.start()
+        else:
+            self._pulse_timer.stop()
+            self._pulse_phase = 0
+        self.update()
+
+    def _tick_pulse(self) -> None:
+        self._pulse_phase = (self._pulse_phase + 1) % 20
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.RightButton:
+            self.context_menu_requested.emit(event.globalPosition().toPoint())
+            event.accept()
+            return
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._press_global = event.globalPosition().toPoint()
+            self._dragged = False
+            parent = self.window()
+            if hasattr(parent, "_begin_drag"):
+                parent._begin_drag(self._press_global)
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._press_global is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            cur = event.globalPosition().toPoint()
+            if (cur - self._press_global).manhattanLength() > 5:
+                self._dragged = True
+            parent = self.window()
+            if self._dragged and hasattr(parent, "_continue_drag"):
+                parent._continue_drag(cur)
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            parent = self.window()
+            if hasattr(parent, "_end_drag"):
+                parent._end_drag()
+            if not self._dragged:
+                self.clicked.emit()
+            self._press_global = None
+            self._dragged = False
+            event.accept()
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        # Base accent color: Amber in ACT, Sky Blue in TEACH, Emerald pulse while executing
+        if self._executing:
+            accent = QColor("#34D399")
+            # Smooth breathing ring alpha while executing
+            wave = abs(10 - self._pulse_phase) / 10.0
+            ring_alpha = int(130 + wave * 125)
+            ring_w = 2.6
+        elif self._mode == SessionMode.TEACH:
+            accent = QColor("#38BDF8")
+            ring_alpha = 210 if self._hovered else 140
+            ring_w = 1.8
+        else:
+            accent = QColor("#F59E0B")
+            ring_alpha = 215 if self._hovered else 145
+            ring_w = 1.8
+
+        # Dark frosted circle body
+        bg = QColor("#2D2D33" if self._hovered else "#222226")
+        ring = QColor(accent)
+        ring.setAlpha(ring_alpha)
+
+        painter.setPen(QPen(ring, ring_w))
+        painter.setBrush(bg)
+        painter.drawEllipse(QRectF(3, 3, self.width() - 6, self.height() - 6))
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        if self._executing:
+            painter.setPen(Qt.PenStyle.NoPen)
+            for idx, offset in enumerate((-6.0, 0.0, 6.0)):
+                active_dot = (self._pulse_phase // 3) % 3 == idx
+                c = QColor("#6EE7B7" if active_dot else "#71717A")
+                r = 2.4 if active_dot else 1.7
+                painter.setBrush(c)
+                painter.drawEllipse(QPointF(cx + offset, cy), r, r)
+        else:
+            pen = QPen(QColor("#F4F4F6"), 1.8)
+            pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+            pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            painter.setPen(pen)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            path = QPainterPath()
+            path.moveTo(QPointF(cx - 4.5, cy + 1.8))
+            path.lineTo(QPointF(cx, cy - 2.8))
+            path.lineTo(QPointF(cx + 4.5, cy + 1.8))
+            painter.drawPath(path)
+
+        painter.end()
+
+
+class _SendActionButton(QPushButton):
+    """Clean circular right-side Send button with a crisp upward arrow icon."""
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFixedSize(34, 34)
+        self.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self._mode = SessionMode.ACT
+        self._hovered = False
+        self.setToolTip("Send command (Enter)")
+
+    def set_mode(self, mode: SessionMode) -> None:
+        self._mode = mode
+        self.update()
+
+    def enterEvent(self, event) -> None:  # noqa: N802
+        self._hovered = True
+        self.update()
+        super().enterEvent(event)
+
+    def leaveEvent(self, event) -> None:  # noqa: N802
+        self._hovered = False
+        self.update()
+        super().leaveEvent(event)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        bg = QColor("#45454D" if self._hovered else "#35353B")
+        ring = QColor("#38BDF8" if self._mode == SessionMode.TEACH else "#F59E0B")
+        ring.setAlpha(185 if self._hovered else 110)
+
+        painter.setPen(QPen(ring, 1.5))
+        painter.setBrush(bg)
+        painter.drawEllipse(QRectF(2, 2, self.width() - 4, self.height() - 4))
+
+        arrow_color = QColor("#FFFFFF" if self._mode == SessionMode.TEACH else "#FDE68A")
+        pen = QPen(arrow_color, 2.0)
+        pen.setCapStyle(Qt.PenCapStyle.RoundCap)
+        pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+        painter.setPen(pen)
+        painter.setBrush(Qt.BrushStyle.NoBrush)
+
+        cx = self.width() / 2.0
+        cy = self.height() / 2.0
+        path = QPainterPath()
+        path.moveTo(QPointF(cx, cy + 5.5))
+        path.lineTo(QPointF(cx, cy - 5.0))
+        path.moveTo(QPointF(cx - 4.2, cy - 0.8))
+        path.lineTo(QPointF(cx, cy - 5.0))
+        path.lineTo(QPointF(cx + 4.2, cy - 0.8))
+        painter.drawPath(path)
+
+        painter.end()
+
+
+class GlideFloatingBar(QWidget):
+    """Bottom-center circular pop-up orb that expands into a compact chat pill and
+    automatically collapses back into a circle while executing a task."""
+
+    ipc_message_received = Signal(dict)
+    local_reply_ready = Signal(str)
+
+    def __init__(
+        self,
+        ipc_client: LocalIPCClient | None = None,
+        initial_mode: SessionMode = SessionMode.ACT,
+        policy: SecurityPolicyEngine | None = None,
+        config: GlideConfig | None = None,
+        start_collapsed: bool = True,
+    ) -> None:
+        super().__init__(None)
+        self.config = config or GlideConfig()
+        self.ipc_client = ipc_client
+        self.policy = policy or SecurityPolicyEngine(self.config)
+        self.mode = initial_mode
+        self.attached_window: WindowInfo | None = None
+        self._drag_offset: QPoint | None = None
+        self._teach_steps: list[TeachStep] = []
+        self._teach_header: str = ""
+        self._teach_index: int = 0
+        self._is_collapsed: bool = start_collapsed
+        self._is_executing: bool = False
+
+        self.setWindowTitle("glideX Floating Bar")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+
+        self._build_ui()
+        self._apply_mode_visuals()
+        if start_collapsed:
+            self.collapse(executing=False, preserve_anchor=False)
+        else:
+            self.expand(preserve_anchor=False)
+        self.position_bottom_right()
+
+        self.ipc_message_received.connect(self._handle_ipc_message)
+        self.local_reply_ready.connect(self._on_local_reply_ready)
+
+    @property
+    def is_collapsed(self) -> bool:
+        return self._is_collapsed
+
+    @property
+    def is_executing(self) -> bool:
+        return self._is_executing
+
+    def _build_ui(self) -> None:
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(10, 10, 14, 10)
+        outer.setSpacing(6)
+
+        # Clean reply / Teach Mode card sits ABOVE the pill/orb (since bar lives at bottom of screen!)
+        self.reply_card = QFrame(self)
+        self.reply_card.setObjectName("replyCard")
+        self.reply_card.setMaximumWidth(448)
+        self.reply_card.setStyleSheet(
+            """
+            #replyCard {
+                background-color: rgba(28, 28, 32, 244);
+                border: 1px solid rgba(68, 68, 76, 200);
+                border-radius: 14px;
+            }
+            """
+        )
+        reply_outer = QVBoxLayout(self.reply_card)
+        reply_outer.setContentsMargins(14, 8, 10, 8)
+        reply_outer.setSpacing(6)
+
+        reply_top = QHBoxLayout()
+        reply_top.setSpacing(8)
+
+        self.reply_label = QLabel("", self.reply_card)
+        self.reply_label.setWordWrap(True)
+        self.reply_label.setFont(QFont("Segoe UI", 9))
+        self.reply_label.setStyleSheet("color: #E4E4E7; background: transparent; border: none;")
+        reply_top.addWidget(self.reply_label, 1)
+
+        dismiss_btn = QPushButton("×", self.reply_card)
+        dismiss_btn.setFixedSize(20, 20)
+        dismiss_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        dismiss_btn.setStyleSheet(
+            "QPushButton { background: transparent; color: #A1A1AA; border: none; font-size: 13px; }"
+            "QPushButton:hover { color: #FFFFFF; }"
+        )
+        dismiss_btn.clicked.connect(self.hide_reply)
+        reply_top.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
+        reply_outer.addLayout(reply_top)
+
+        # Interactive Teach Mode step navigation bar (hidden for normal 1-line replies)
+        self.teach_nav = QWidget(self.reply_card)
+        nav_layout = QHBoxLayout(self.teach_nav)
+        nav_layout.setContentsMargins(0, 2, 0, 0)
+        nav_layout.setSpacing(6)
+
+        self.teach_progress_lbl = QLabel("", self.teach_nav)
+        self.teach_progress_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        self.teach_progress_lbl.setStyleSheet("color: #7DD3FC; background: transparent; border: none;")
+        nav_layout.addWidget(self.teach_progress_lbl, 1)
+
+        btn_css = (
+            "QPushButton { background: rgba(255,255,255,14); color: #E4E4E7; border: 1px solid #3F3F46;"
+            " border-radius: 8px; padding: 2px 9px; font-size: 11px; }"
+            "QPushButton:hover { background: rgba(56,189,248,45); border-color: #38BDF8; color: #FFFFFF; }"
+            "QPushButton:disabled { color: #52525B; background: transparent; border-color: #2E2E33; }"
+        )
+        self.prev_step_btn = QPushButton("‹ Prev", self.teach_nav)
+        self.prev_step_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.prev_step_btn.setStyleSheet(btn_css)
+        self.prev_step_btn.clicked.connect(self.prev_teach_step)
+        nav_layout.addWidget(self.prev_step_btn)
+
+        self.next_step_btn = QPushButton("Next ›", self.teach_nav)
+        self.next_step_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.next_step_btn.setStyleSheet(btn_css)
+        self.next_step_btn.clicked.connect(self.next_teach_step)
+        nav_layout.addWidget(self.next_step_btn)
+
+        self.teach_nav.hide()
+        reply_outer.addWidget(self.teach_nav)
+
+        self.reply_card.hide()
+        outer.addWidget(self.reply_card, 0, Qt.AlignmentFlag.AlignRight)
+
+        # Compact circular orb widget (visible when collapsed or executing a task)
+        self.orb_btn = _CircularOrbButton(self)
+        orb_shadow = QGraphicsDropShadowEffect(self.orb_btn)
+        orb_shadow.setBlurRadius(14)
+        orb_shadow.setOffset(0, 4)
+        orb_shadow.setColor(QColor(0, 0, 0, 150))
+        self.orb_btn.setGraphicsEffect(orb_shadow)
+        self.orb_btn.clicked.connect(self.expand)
+        self.orb_btn.context_menu_requested.connect(self._open_orb_menu)
+        outer.addWidget(self.orb_btn, 0, Qt.AlignmentFlag.AlignRight)
+
+        # Expandable compact pill wrapper (hidden while collapsed/executing)
+        self._pill_wrapper = QWidget(self)
+        self._pill_wrapper.setFixedSize(460, 56)
+
+        self.pill_frame = QFrame(self._pill_wrapper)
+        self.pill_frame.setGeometry(0, 8, 448, 46)
+        self.pill_frame.setObjectName("glidePill")
+        self.pill_frame.setStyleSheet(
+            """
+            #glidePill {
+                background-color: rgba(34, 34, 38, 246);
+                border: 1px solid rgba(72, 72, 78, 210);
+                border-radius: 23px;
+            }
+            """
+        )
+
+        shadow = QGraphicsDropShadowEffect(self.pill_frame)
+        shadow.setBlurRadius(22)
+        shadow.setOffset(0, 6)
+        shadow.setColor(QColor(0, 0, 0, 140))
+        self.pill_frame.setGraphicsEffect(shadow)
+
+        pill_layout = QHBoxLayout(self.pill_frame)
+        pill_layout.setContentsMargins(10, 5, 7, 5)
+        pill_layout.setSpacing(7)
+
+        # Left '+' optional quick window-switcher button
+        self.plus_btn = QPushButton("+", self.pill_frame)
+        self.plus_btn.setFixedSize(28, 28)
+        self.plus_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.plus_btn.setToolTip("Optional: quick-switch focus to an open window")
+        self.plus_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: transparent;
+                color: #D4D4D8;
+                border: none;
+                border-radius: 14px;
+                font-size: 19px;
+                font-weight: 400;
+                padding-bottom: 2px;
+            }
+            QPushButton:hover {
+                background-color: rgba(255, 255, 255, 18);
+                color: #FFFFFF;
+            }
+            """
+        )
+        self.plus_btn.clicked.connect(self._open_window_picker)
+        pill_layout.addWidget(self.plus_btn)
+
+        # Clickable ACT / TEACH mode badge
+        self.mode_badge = QPushButton("ACT", self.pill_frame)
+        self.mode_badge.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
+        self.mode_badge.setFixedHeight(20)
+        self.mode_badge.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.mode_badge.setToolTip("Click to toggle Act / Teach mode")
+        self.mode_badge.clicked.connect(self.toggle_mode)
+        pill_layout.addWidget(self.mode_badge)
+
+        # Center borderless prompt input
+        self.prompt_input = QLineEdit(self.pill_frame)
+        self.prompt_input.setFont(QFont("Segoe UI", 10))
+        self.prompt_input.setPlaceholderText("Tell glideX what to do on screen...")
+        self.prompt_input.setStyleSheet(
+            """
+            QLineEdit {
+                background: transparent;
+                border: none;
+                color: #F4F4F6;
+                selection-background-color: #38BDF8;
+                selection-color: #09090B;
+            }
+            """
+        )
+        self.prompt_input.returnPressed.connect(self.submit_prompt)
+        pill_layout.addWidget(self.prompt_input, 1)
+
+        # Right circular Send (↑) button
+        self.send_btn = _SendActionButton(self.pill_frame)
+        self.send_btn.clicked.connect(self.submit_prompt)
+        pill_layout.addWidget(self.send_btn)
+
+        # Top-right circular '×' button (collapses to orb on normal click; right-click/double-click or Ctrl+Alt+Esc stops)
+        self.close_btn = QPushButton("×", self._pill_wrapper)
+        self.close_btn.setGeometry(434, 0, 22, 22)
+        self.close_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        self.close_btn.setToolTip("Minimize back to circular orb (Ctrl+Alt+Esc to quit)")
+        self.close_btn.setStyleSheet(
+            """
+            QPushButton {
+                background-color: #2E2E33;
+                color: #E4E4E7;
+                border: 1px solid #4A4A52;
+                border-radius: 11px;
+                font-size: 13px;
+                font-weight: 600;
+                padding-bottom: 1px;
+            }
+            QPushButton:hover {
+                background-color: #3F3F46;
+                border-color: #71717A;
+                color: #FFFFFF;
+            }
+            """
+        )
+        self.close_btn.clicked.connect(lambda: self.collapse(executing=False))
+
+        outer.addWidget(self._pill_wrapper, 0, Qt.AlignmentFlag.AlignRight)
+        self.adjustSize()
+
+    def _keep_in_screen(self, right_x: int, bottom_y: int) -> None:
+        """Anchor to the bottom-right corner so expanding opens leftward and collapsing stays tucked right."""
+        self.adjustSize()
+        app = QApplication.instance()
+        x = right_x - self.width()
+        y = bottom_y - self.height()
+        if app is not None and app.primaryScreen() is not None:
+            avail = app.primaryScreen().availableGeometry()
+            x = max(avail.left() + 8, min(x, avail.right() - self.width() - 8))
+            y = max(avail.top() + 8, min(y, avail.bottom() - self.height() - 8))
+        self.move(x, y)
+
+    def position_bottom_right(self) -> None:
+        """Place the small circular orb neatly in the bottom-right corner above the taskbar."""
+        self.adjustSize()
+        app = QApplication.instance()
+        if app is not None and app.primaryScreen() is not None:
+            avail = app.primaryScreen().availableGeometry()
+            x = avail.right() - self.width() - 16
+            y = avail.bottom() - self.height() - 16
+            self.move(x, y)
+
+    def position_bottom_center(self) -> None:
+        self.position_bottom_right()
+
+    def position_top_center(self) -> None:
+        self.position_bottom_right()
+
+    def expand(self, preserve_anchor: bool = True) -> None:
+        """Expand the small circular orb leftward into the compact pill chat box."""
+        rx = self.x() + self.width()
+        by = self.y() + self.height()
+        self._is_collapsed = False
+        self.orb_btn.hide()
+        self._pill_wrapper.show()
+        self.adjustSize()
+        if preserve_anchor:
+            self._keep_in_screen(rx, by)
+        self.prompt_input.setFocus()
+
+    def collapse(self, executing: bool = False, preserve_anchor: bool = True) -> None:
+        """Collapse back into the small circular orb anchored at the bottom-right."""
+        rx = self.x() + self.width()
+        by = self.y() + self.height()
+        self._is_collapsed = True
+        self._is_executing = executing
+        self._pill_wrapper.hide()
+        if executing:
+            self.reply_card.hide()
+        self.orb_btn.set_state(self.mode, executing=executing)
+        self.orb_btn.show()
+        self.adjustSize()
+        if preserve_anchor:
+            self._keep_in_screen(rx, by)
+
+    def set_executing(self, running: bool) -> None:
+        """Update execution state: collapses to small pulsing circular orb while running."""
+        self._is_executing = running
+        self.orb_btn.set_state(self.mode, executing=running)
+        if running and not self._is_collapsed:
+            self.collapse(executing=True)
+
+    def _apply_mode_visuals(self) -> None:
+        self.send_btn.set_mode(self.mode)
+        self.orb_btn.set_state(self.mode, executing=self._is_executing)
+        win_label = (
+            self.attached_window.title[:22]
+            if self.attached_window is not None
+            else None
+        )
+        if self.mode == SessionMode.TEACH:
+            self.mode_badge.setText("TEACH")
+            self.mode_badge.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(56, 189, 248, 34);
+                    color: #7DD3FC;
+                    border: 1px solid rgba(56, 189, 248, 95);
+                    border-radius: 10px;
+                    padding: 0 7px;
+                }
+                QPushButton:hover { background-color: rgba(56, 189, 248, 55); }
+                """
+            )
+            placeholder = (
+                f"Guide me on {win_label}..."
+                if win_label
+                else "Ask glideX to guide you..."
+            )
+        else:
+            self.mode_badge.setText("ACT")
+            self.mode_badge.setStyleSheet(
+                """
+                QPushButton {
+                    background-color: rgba(245, 158, 11, 38);
+                    color: #FCD34D;
+                    border: 1px solid rgba(245, 158, 11, 110);
+                    border-radius: 10px;
+                    padding: 0 7px;
+                }
+                QPushButton:hover { background-color: rgba(245, 158, 11, 60); }
+                """
+            )
+            placeholder = (
+                f"Do in {win_label}..."
+                if win_label
+                else "Tell glideX what to do..."
+            )
+        self.prompt_input.setPlaceholderText(placeholder)
+
+    def set_mode(self, mode: SessionMode, notify_ipc: bool = True) -> None:
+        self.mode = mode
+        self.policy.set_mode(mode)
+        self._apply_mode_visuals()
+        if notify_ipc and self.ipc_client is not None:
+            self.ipc_client.send({"type": "mode_changed", "mode": mode.value})
+
+    def toggle_mode(self) -> None:
+        new_mode = SessionMode.ACT if self.mode == SessionMode.TEACH else SessionMode.TEACH
+        self.set_mode(new_mode, notify_ipc=True)
+
+    def _open_orb_menu(self, global_pos: QPoint) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #232327;
+                color: #F4F4F6;
+                border: 1px solid #3F3F46;
+                border-radius: 10px;
+                padding: 6px;
+            }
+            QMenu::item { padding: 6px 14px; border-radius: 6px; }
+            QMenu::item:selected { background-color: #38BDF8; color: #09090B; }
+            """
+        )
+        act_open = menu.addAction("Open command box")
+        act_open.triggered.connect(self.expand)
+        next_mode = "Teach" if self.mode == SessionMode.ACT else "Act"
+        act_toggle = menu.addAction(f"Switch to {next_mode} mode")
+        act_toggle.triggered.connect(self.toggle_mode)
+        menu.addSeparator()
+        act_stop = menu.addAction("Stop & Close glideX (Ctrl+Alt+Esc)")
+        act_stop.triggered.connect(self.trigger_emergency_stop)
+        menu.exec(global_pos)
+
+    def _open_window_picker(self) -> None:
+        menu = QMenu(self)
+        menu.setStyleSheet(
+            """
+            QMenu {
+                background-color: #232327;
+                color: #F4F4F6;
+                border: 1px solid #3F3F46;
+                border-radius: 10px;
+                padding: 6px;
+            }
+            QMenu::item { padding: 6px 14px; border-radius: 6px; }
+            QMenu::item:selected { background-color: #38BDF8; color: #09090B; }
+            """
+        )
+
+        windows = list_visible_windows(policy=self.policy, include_blocked=False)
+        if not windows:
+            empty_act = menu.addAction("No eligible windows found")
+            empty_act.setEnabled(False)
+        else:
+            for win in windows[:15]:
+                prefix = "✓ " if (self.attached_window and self.attached_window.hwnd == win.hwnd) else ""
+                label = f"{prefix}{win.title[:44]}  ({win.process_name})"
+                act = menu.addAction(label)
+                act.triggered.connect(lambda _checked=False, w=win: self.approve_window(w))
+
+        menu.addSeparator()
+        stop_act = menu.addAction("Stop & Close glideX")
+        stop_act.triggered.connect(self.trigger_emergency_stop)
+
+        menu.exec(self.plus_btn.mapToGlobal(QPoint(0, -140)))
+
+    def approve_window(self, window: WindowInfo) -> None:
+        decision = self.policy.approve_window(window)
+        if not decision.allowed:
+            self.show_reply(f"Blocked: {decision.reason}")
+            return
+        self.attached_window = window
+        self._apply_mode_visuals()
+        if self.ipc_client is not None:
+            self.ipc_client.send({"type": "window_approved", "hwnd": window.hwnd})
+
+    def revoke_window(self) -> None:
+        self.attached_window = None
+        self.policy.revoke_window()
+        self._teach_steps = []
+        self._apply_mode_visuals()
+        if self.ipc_client is not None:
+            self.ipc_client.send({"type": "window_revoked"})
+
+    def _on_local_reply_ready(self, reply: str) -> None:
+        self.set_executing(False)
+        if reply:
+            self.show_reply(reply)
+
+    def _answer_standalone_async(self, command: str) -> None:
+        """Execute command live on screen (ACT) or guide (TEACH) when running standalone."""
+        try:
+            boot = ensure_ollama_ready(
+                base_url=self.config.ollama_url,
+                preferred_model=self.config.ollama_model,
+                auto_start=True,
+                auto_pull=False,
+                wait_seconds=4.0,
+            )
+            llm: LocalLLMBackend = (
+                OllamaBackend(self.config.ollama_url, boot.active_model, timeout=12.0)
+                if (boot.running and boot.active_model)
+                else DeterministicBackend()
+            )
+
+            def _active_win() -> WindowInfo | None:
+                fg = get_foreground_window(policy=self.policy)
+                if fg is not None and not fg.title.startswith(("glideX Floating Bar", "Glide MCP")):
+                    return fg
+                if self.attached_window is not None:
+                    return self.attached_window
+                wins = list_visible_windows(policy=self.policy, include_blocked=False)
+                return wins[0] if wins else None
+
+            def _get_snap() -> UISnapshot | None:
+                w = _active_win()
+                if w is None:
+                    return None
+                if not self.policy.check_window_sensitivity(w).allowed:
+                    return UISnapshot(window=w, elements=[])
+                return extract_uia_snapshot(w, max_depth=8, max_elements=60, max_ms=160.0)
+
+            executor = BatchExecutor(
+                policy=self.policy,
+                config=self.config,
+                foreground_fn=_active_win,
+            )
+            agent = DirectOnScreenAgent(
+                policy=self.policy,
+                executor=executor,
+                llm_getter=lambda: llm,
+                snapshot_getter=_get_snap,
+            )
+            reply, _res = agent.handle_command(command)
+            self.local_reply_ready.emit(reply)
+        except Exception as exc:
+            self.local_reply_ready.emit(f"Execution error: {exc}")
+
+    def submit_prompt(self) -> str | None:
+        text = self.prompt_input.text().strip()
+        if not text:
+            return None
+        self.prompt_input.clear()
+
+        # Collapse immediately back to the small circular orb while executing!
+        self.collapse(executing=True)
+
+        if self.ipc_client is not None:
+            self.ipc_client.send({"type": "user_prompt", "text": text})
+            return text
+
+        threading.Thread(
+            target=self._answer_standalone_async,
+            args=(text,),
+            daemon=True,
+        ).start()
+        return text
+
+    def show_reply(self, message: str, keep_teach_nav: bool = False) -> None:
+        rx = self.x() + self.width()
+        by = self.y() + self.height()
+        if not keep_teach_nav:
+            self.teach_nav.hide()
+        self.reply_label.setText(message)
+        self.reply_card.show()
+        self._keep_in_screen(rx, by)
+
+    def hide_reply(self) -> None:
+        rx = self.x() + self.width()
+        by = self.y() + self.height()
+        self.teach_nav.hide()
+        self.reply_card.hide()
+        self._keep_in_screen(rx, by)
+
+    def _render_current_teach_step(self) -> None:
+        if not self._teach_steps:
+            self.teach_nav.hide()
+            return
+        total = len(self._teach_steps)
+        self._teach_index = max(0, min(self._teach_index, total - 1))
+        step = self._teach_steps[self._teach_index]
+        title_part = f"{step.title}: " if step.title else ""
+        lines: list[str] = []
+        if self._teach_header and self._teach_index == 0:
+            lines.append(self._teach_header)
+        lines.append(f"{step.step_number}. {title_part}{step.instruction}")
+
+        if total > 1:
+            self.teach_progress_lbl.setText(f"Teach Step {self._teach_index + 1} of {total}")
+            self.prev_step_btn.setEnabled(self._teach_index > 0)
+            self.next_step_btn.setEnabled(self._teach_index < total - 1)
+            self.teach_nav.show()
+        else:
+            self.teach_nav.hide()
+        self.show_reply("\n".join(lines), keep_teach_nav=(total > 1))
+
+    def next_teach_step(self) -> None:
+        if self._teach_index + 1 < len(self._teach_steps):
+            self._teach_index += 1
+            self._render_current_teach_step()
+
+    def prev_teach_step(self) -> None:
+        if self._teach_index > 0:
+            self._teach_index -= 1
+            self._render_current_teach_step()
+
+    def show_teach_steps(self, steps: list[TeachStep], header: str = "") -> None:
+        self._teach_steps = list(steps)
+        self._teach_header = header
+        self._teach_index = 0
+        if self._teach_steps:
+            self.set_executing(False)
+            self._render_current_teach_step()
+
+    def clear_teach_steps(self) -> None:
+        self._teach_steps = []
+        self._teach_header = ""
+        self._teach_index = 0
+        self.hide_reply()
+
+    def trigger_emergency_stop(self) -> None:
+        self.policy.trigger_kill_switch("User stopped Glide")
+        self.attached_window = None
+        self._teach_steps = []
+        if self.ipc_client is not None:
+            self.ipc_client.send({"type": "kill_switch", "reason": "Floating orb stop"})
+            self.ipc_client.send({"type": "bar_closed"})
+            self.ipc_client.close()
+        self.close()
+
+    def _handle_ipc_message(self, msg: dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        if mtype == "task_state":
+            self.set_executing(bool(msg.get("running")))
+        elif mtype == "session_update":
+            if "mode" in msg:
+                try:
+                    self.set_mode(SessionMode(msg["mode"]), notify_ipc=False)
+                except ValueError:
+                    pass
+            if msg.get("approved_window"):
+                self.attached_window = WindowInfo(**msg["approved_window"])
+                self._apply_mode_visuals()
+            elif msg.get("approved_window") is None and "approved_window" in msg:
+                self.attached_window = None
+                self._apply_mode_visuals()
+        elif mtype == "show_teach_overlay":
+            raw_steps = msg.get("steps") or []
+            steps = [TeachStep(**s) for s in raw_steps]
+            self.show_teach_steps(steps, header=str(msg.get("header") or ""))
+        elif mtype == "clear_teach_overlay":
+            self.clear_teach_steps()
+        elif mtype == "show_reply":
+            self.set_executing(False)
+            text = str(msg.get("message") or "")
+            if text:
+                self.show_reply(text)
+        elif mtype == "close_bar":
+            self._teach_steps = []
+            self.close()
+
+    # Shared smooth drag helpers (works for both circular orb & expanded pill)
+    def _begin_drag(self, global_pos: QPoint) -> None:
+        self._drag_offset = global_pos - self.frameGeometry().topLeft()
+
+    def _continue_drag(self, global_pos: QPoint) -> None:
+        if self._drag_offset is not None:
+            self.move(global_pos - self._drag_offset)
+
+    def _end_drag(self) -> None:
+        self._drag_offset = None
+
+    def mousePressEvent(self, event) -> None:  # noqa: N802
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._begin_drag(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseMoveEvent(self, event) -> None:  # noqa: N802
+        if self._drag_offset is not None and (event.buttons() & Qt.MouseButton.LeftButton):
+            self._continue_drag(event.globalPosition().toPoint())
+            event.accept()
+
+    def mouseReleaseEvent(self, event) -> None:  # noqa: N802
+        self._end_drag()
+        event.accept()
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        mods = event.modifiers()
+        if (
+            event.key() == Qt.Key.Key_Escape
+            and (mods & Qt.KeyboardModifier.ControlModifier)
+            and (mods & Qt.KeyboardModifier.AltModifier)
+        ):
+            self.trigger_emergency_stop()
+            return
+        if event.key() == Qt.Key.Key_Escape and not self._is_collapsed:
+            self.collapse(executing=False)
+            return
+        super().keyPressEvent(event)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="glideX Floating Orb & Chat Pill UI")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--token", default="")
+    parser.add_argument("--mode", default="act", choices=["teach", "act"])
+    args = parser.parse_args()
+
+    app = QApplication(sys.argv)
+    app.setQuitOnLastWindowClosed(True)
+
+    cfg = GlideConfig()
+    if args.port == 0 and cfg.auto_start_ollama:
+        threading.Thread(
+            target=ensure_ollama_ready,
+            kwargs={
+                "base_url": cfg.ollama_url,
+                "preferred_model": cfg.ollama_model,
+                "auto_start": True,
+                "auto_pull": False,
+            },
+            daemon=True,
+        ).start()
+
+    # Start as compact circular orb at bottom-center of screen
+    bar = GlideFloatingBar(initial_mode=SessionMode(args.mode), config=cfg, start_collapsed=True)
+
+    if args.port > 0 and args.token:
+        client = LocalIPCClient(
+            host=args.host,
+            port=args.port,
+            token=args.token,
+            on_message=lambda msg: bar.ipc_message_received.emit(msg),
+        )
+        if client.connect():
+            bar.ipc_client = client
+
+    bar.show()
+    sys.exit(app.exec())
+
+
+if __name__ == "__main__":
+    main()

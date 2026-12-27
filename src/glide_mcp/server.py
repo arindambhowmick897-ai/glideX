@@ -1,0 +1,1059 @@
+"""Universal FastMCP server for Glide MCP.
+
+Works with any MCP-compatible AI agent (Antigravity, Claude Desktop / Claude Code,
+Cursor, Windsurf, etc.) over local stdio transport.
+
+Behavior:
+- Explicit opt-in: agents activate Glide MCP when the user mentions it or types a
+  command in the hovering Floating Bar.
+- No per-window approval gate: full-screen real-time mouse & keyboard control across
+  all apps and the Start Menu / taskbar, EXCEPT Banking/Payments and WhatsApp (which
+  require asking the user first).
+- Always acts visually on screen via real mouse/keyboard — never silently via shell.
+"""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+from typing import Any, Callable
+
+try:
+    # mcp >= 2.0
+    from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:
+    # mcp 1.x fallback
+    from mcp.server.fastmcp import FastMCP  # type: ignore[no-redef]
+
+from glide_mcp.bootstrap import OllamaBootstrapStatus, ensure_ollama_ready
+from glide_mcp.config import GlideConfig
+from glide_mcp.executor.actions import InputDriver, Win32InputDriver
+from glide_mcp.executor.batch import BatchExecutor
+from glide_mcp.executor.direct_agent import DirectOnScreenAgent
+from glide_mcp.executor.office_files import (
+    create_excel_sheet as _create_excel_sheet_impl,
+    create_word_document as _create_word_document_impl,
+    organize_files as _organize_files_impl,
+    undo_last_organization as _undo_last_organization_impl,
+)
+from glide_mcp.ipc import LocalIPCServer
+from glide_mcp.memory.local_llm import LocalLLMBackend, OllamaBackend
+from glide_mcp.memory.skill_cache import LocalSkillCache
+from glide_mcp.memory.summary import RollingStateMemory
+from glide_mcp.models import (
+    ActionStep,
+    BoundingBox,
+    SessionMode,
+    TeachStep,
+    UISnapshot,
+    WindowInfo,
+)
+from glide_mcp.perception.hittest import HitTestResult
+from glide_mcp.perception.local_vision import LocalVisionAnalyzer
+from glide_mcp.perception.ocr import extract_ocr_elements
+from glide_mcp.perception.screen import (
+    LiveScreenMonitor,
+    capture_compact_jpeg_base64,
+    capture_window_region,
+)
+from glide_mcp.perception.uia import extract_uia_snapshot
+from glide_mcp.perception.windows import (
+    focus_window,
+    get_foreground_window,
+    get_virtual_screen_rect,
+    get_window_info,
+    list_visible_windows,
+)
+from glide_mcp.security import SecurityPolicyEngine
+
+
+class GlideSessionController:
+    """Core orchestrator behind the MCP tools (cleanly testable without stdio)."""
+
+    def __init__(
+        self,
+        config: GlideConfig | None = None,
+        policy: SecurityPolicyEngine | None = None,
+        driver: InputDriver | None = None,
+        llm_backend: LocalLLMBackend | None = None,
+        window_lookup_fn: Callable[[int], WindowInfo | None] | None = None,
+        window_list_fn: Callable[[], list[WindowInfo]] | None = None,
+        foreground_fn: Callable[[], WindowInfo | None] | None = None,
+        snapshot_fn: Callable[[WindowInfo], UISnapshot] | None = None,
+        ollama_bootstrap_fn: Callable[..., OllamaBootstrapStatus] | None = None,
+        skill_cache: LocalSkillCache | None = None,
+        hittest_fn: Callable[[int, int], HitTestResult] | None = None,
+        vision_analyzer: LocalVisionAnalyzer | None = None,
+    ) -> None:
+        self.config = config or GlideConfig()
+        self.policy = policy or SecurityPolicyEngine(self.config)
+        # async_llm=True removes the 2.2s blocking Ollama wait on every tool call!
+        self.memory = RollingStateMemory(self.config, llm_backend=llm_backend, async_llm=True)
+        self._window_lookup_fn = window_lookup_fn or (
+            lambda hwnd: get_window_info(hwnd, policy=self.policy)
+        )
+        self._window_list_fn = window_list_fn or (
+            lambda: list_visible_windows(policy=self.policy, include_blocked=False)
+        )
+        self._foreground_fn = foreground_fn or (
+            lambda: get_foreground_window(policy=self.policy)
+        )
+        self._custom_snapshot_fn = snapshot_fn
+        self._ollama_bootstrap_fn = ollama_bootstrap_fn or ensure_ollama_ready
+        self._custom_llm_injected = llm_backend is not None
+
+        self.executor = BatchExecutor(
+            policy=self.policy,
+            config=self.config,
+            driver=driver or Win32InputDriver(),
+            snapshot_fn=self._capture_snapshot_internal,
+            foreground_fn=self._resolve_active_window,
+            hittest_fn=hittest_fn,
+        )
+        self.skill_cache = skill_cache or LocalSkillCache()
+        self.direct_agent = DirectOnScreenAgent(
+            policy=self.policy,
+            executor=self.executor,
+            llm_getter=lambda: self.memory.llm,
+            snapshot_getter=self._safe_current_snapshot,
+            skill_cache=self.skill_cache,
+        )
+        self.screen_monitor = LiveScreenMonitor(fps=8.0)
+        self.vision_analyzer = vision_analyzer or LocalVisionAnalyzer(self.config)
+        self.ipc = LocalIPCServer(
+            host=self.config.ipc_host,
+            port=self.config.ipc_port,
+            on_event=self._on_bar_event,
+        )
+        self._bar_proc: subprocess.Popen[bytes] | None = None
+        self._session_active: bool = False
+        self._last_snapshot: UISnapshot | None = None
+        self._watcher_running: bool = False
+        self._last_watched_key: tuple[int, str] | None = None
+        self._auto_read_count: int = 0
+        self._last_auto_read_title: str | None = None
+
+    def _start_window_watcher(self) -> None:
+        if self._watcher_running:
+            return
+        self._watcher_running = True
+        import threading
+
+        threading.Thread(target=self._window_watch_loop, daemon=True).start()
+
+    def _stop_window_watcher(self) -> None:
+        self._watcher_running = False
+        self._last_watched_key = None
+
+    def _poll_window_watcher_once(self) -> bool:
+        """Detect active app or browser-tab changes and auto-read UIA (skipping Banking/WhatsApp)."""
+        if not self._session_active or self.policy.is_killed:
+            return False
+        win = self._resolve_active_window()
+        if win is None:
+            return False
+        key = (win.hwnd, win.title)
+        if key == self._last_watched_key:
+            return False
+        self._last_watched_key = key
+
+        # Strictly skip Banking / Payments & WhatsApp!
+        if not self.policy.check_window_sensitivity(win).allowed:
+            self.memory.record_step(f"Skipped restricted window/tab: '{win.title}'")
+            return False
+
+        snap = self._capture_snapshot_internal(win)
+        self._last_snapshot = snap
+        self.memory.attached_window = win.title
+        self.memory.record_snapshot(snap)
+        self._auto_read_count += 1
+        self._last_auto_read_title = win.title
+        return True
+
+    def _window_watch_loop(self) -> None:
+        import time
+
+        while self._watcher_running and self._session_active:
+            try:
+                self._poll_window_watcher_once()
+            except Exception:
+                pass
+            time.sleep(0.35)
+
+    def _safe_current_snapshot(self) -> UISnapshot | None:
+        win = self._resolve_active_window()
+        if win is None:
+            return self._last_snapshot
+        if not self.policy.check_window_sensitivity(win).allowed:
+            return UISnapshot(window=win, elements=[])
+        snap = self._capture_snapshot_internal(win)
+        self._last_snapshot = snap
+        return snap
+
+    @property
+    def is_active(self) -> bool:
+        return self._session_active
+
+    def _resolve_active_window(self) -> WindowInfo | None:
+        """Resolve whichever real window is currently active (skipping the glideX orb itself)."""
+        fg = self._foreground_fn()
+        if fg is not None and not fg.title.startswith(("glideX Floating Bar", "Glide MCP")):
+            return fg
+        if self.policy.approved_window is not None:
+            refreshed = self._window_lookup_fn(self.policy.approved_window.hwnd)
+            if refreshed is not None:
+                return refreshed
+            return self.policy.approved_window
+        windows = self._window_list_fn()
+        return windows[0] if windows else None
+
+    def _capture_snapshot_internal(self, window: WindowInfo) -> UISnapshot:
+        if self._custom_snapshot_fn is not None:
+            return self._custom_snapshot_fn(window)
+
+        snap = extract_uia_snapshot(
+            window,
+            max_depth=self.config.max_uia_depth,
+            max_elements=self.config.max_ui_elements,
+        )
+        if len(snap.elements) < 3:
+            try:
+                img, cap_ms = capture_window_region(window.rect)
+                ocr_els, ocr_ms = extract_ocr_elements(
+                    img, window, start_index=len(snap.elements) + 1
+                )
+                if ocr_els:
+                    snap.elements.extend(ocr_els)
+                    snap.perception_source = "hybrid" if snap.total_raw_nodes > 0 else "ocr"
+                    snap.capture_ms = round(snap.capture_ms + cap_ms + ocr_ms, 2)
+            except Exception:
+                pass
+        return snap
+
+    def _run_bar_command_directly(self, text: str) -> None:
+        self.ipc.broadcast({"type": "task_state", "running": True})
+        try:
+            reply, res = self.direct_agent.handle_command(text)
+            if res is not None:
+                self.memory.record_batch_result(res)
+            self.ipc.broadcast({"type": "task_state", "running": False})
+            # Always reply to the user when they type in the chat box (never silent!)
+            if reply:
+                self.ipc.broadcast({"type": "show_reply", "message": reply})
+        finally:
+            self.ipc.broadcast({"type": "task_state", "running": False})
+
+    def _on_bar_event(self, msg: dict[str, Any]) -> None:
+        mtype = msg.get("type")
+        if mtype == "user_prompt":
+            text = str(msg.get("text") or "").strip()
+            if text:
+                self.memory.set_prompt(text)
+                # If no remote MCP agent is actively waiting on wait_for_bar_prompt(),
+                # execute immediately on screen via DirectOnScreenAgent so the chat box ALWAYS responds!
+                if not self.ipc.has_waiting_agent and self._session_active:
+                    import threading
+
+                    threading.Thread(
+                        target=self._run_bar_command_directly,
+                        args=(text,),
+                        daemon=True,
+                    ).start()
+        elif mtype == "window_approved":
+            hwnd = int(msg.get("hwnd") or 0)
+            win = self._window_lookup_fn(hwnd)
+            if win is not None:
+                decision = self.policy.approve_window(win)
+                if decision.allowed:
+                    self.memory.set_window(win.title)
+                    focus_window(win.hwnd)
+        elif mtype == "window_revoked":
+            self.policy.revoke_window()
+            self.memory.set_window(None)
+            self._last_snapshot = None
+        elif mtype == "mode_changed":
+            try:
+                new_mode = SessionMode(str(msg.get("mode")))
+                self.policy.set_mode(new_mode)
+                self.memory.mode = new_mode
+                self.memory.record_step(f"Switched mode to {new_mode.value.upper()}")
+            except ValueError:
+                pass
+        elif mtype == "kill_switch":
+            reason = str(msg.get("reason") or "Floating bar kill switch")
+            self.policy.trigger_kill_switch(reason)
+            self.memory.record_step(f"Emergency stop: {reason}")
+            self._last_snapshot = None
+        elif mtype == "bar_closed":
+            self.policy.revoke_window()
+            self._session_active = False
+            self._last_snapshot = None
+
+    def _launch_floating_bar(self, mode: SessionMode) -> bool:
+        if not self.config.auto_launch_bar:
+            return False
+        if self._bar_proc is not None and self._bar_proc.poll() is None:
+            return True
+        port = self.ipc.start()
+        cmd = [
+            sys.executable,
+            "-m",
+            "glide_mcp.ui.floating_bar",
+            "--host",
+            self.config.ipc_host,
+            "--port",
+            str(port),
+            "--token",
+            self.ipc.token,
+            "--mode",
+            mode.value,
+        ]
+        try:
+            self._bar_proc = subprocess.Popen(
+                cmd,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return True
+        except Exception:
+            return False
+
+    def start_session(
+        self,
+        mode: str = "act",
+        goal: str = "",
+        include_initial_state: bool = True,
+    ) -> dict[str, Any]:
+        """Start Glide MCP immediately in 'act' or 'teach' mode AND return live UI state in 1 call."""
+        session_mode = SessionMode(mode.strip().lower())
+        self.policy.reset_kill_switch()
+        self.policy.set_mode(session_mode)
+        self.memory.reset(mode=session_mode, goal=goal)
+        self._session_active = True
+
+        ollama_info: dict[str, Any] = {"status": "disabled"}
+        if (
+            not self._custom_llm_injected
+            and self.config.llm_backend in ("auto", "ollama")
+            and self.config.auto_start_ollama
+        ):
+            boot = self._ollama_bootstrap_fn(
+                base_url=self.config.ollama_url,
+                preferred_model=self.config.ollama_model,
+                auto_start=self.config.auto_start_ollama,
+                auto_pull=self.config.auto_pull_ollama_model,
+            )
+            if boot.running and boot.active_model:
+                self.memory.llm = OllamaBackend(
+                    base_url=self.config.ollama_url,
+                    model=boot.active_model,
+                    timeout=self.config.llm_timeout_seconds,
+                )
+            ollama_info = {
+                "installed": boot.installed,
+                "running": boot.running,
+                "auto_started": boot.auto_started,
+                "model_ready": boot.model_ready,
+                "active_model": boot.active_model,
+                "pull_started": boot.pull_started,
+                "detail": boot.detail,
+            }
+
+        port = self.ipc.start()
+        if self.config.auto_launch_bar:
+            self.screen_monitor.start()
+            self._start_window_watcher()
+        bar_launched = self._launch_floating_bar(session_mode)
+
+        llm_note = (
+            f" | Local LLM: {ollama_info['active_model']}"
+            if ollama_info.get("running") and ollama_info.get("active_model")
+            else ""
+        )
+        self.ipc.broadcast(
+            {
+                "type": "session_update",
+                "mode": session_mode.value,
+                "status": (
+                    f"{session_mode.value.upper()} mode ready{llm_note} — type any command here."
+                ),
+            }
+        )
+
+        initial_state = (
+            self.get_session_state(include_ui_tree=True) if include_initial_state else None
+        )
+        summary = self.memory.build_summary()
+        return {
+            "status": "started",
+            "mode": session_mode.value,
+            "bar_launched": bar_launched,
+            "ipc_port": port,
+            "ollama": ollama_info,
+            "gpu_vision": self.vision_analyzer.get_status(),
+            "saved_skills_count": self.skill_cache.count,
+            "screen_rect": get_virtual_screen_rect().to_compact(),
+            "initial_state": initial_state,
+            "next_instruction": (
+                "PERSISTENT SESSION ACTIVE: Keep glideX connected by calling "
+                "`wait_for_bar_prompt(timeout_seconds=120)` after completing each command, "
+                "looping continuously until the user explicitly asks to disconnect / end_session "
+                "or clicks Stop on the orb. Act VISIBLY ON SCREEN via `run_action_batch` (never "
+                "shell commands). Only ask before touching Banking/Payments or WhatsApp."
+            ),
+            "rolling_summary": summary.summary_text,
+        }
+
+    def end_session(self) -> dict[str, Any]:
+        """Stop session, clear state, and close the Floating Bar."""
+        self.policy.revoke_window()
+        self._session_active = False
+        self._last_snapshot = None
+        self._stop_window_watcher()
+        self.screen_monitor.stop()
+        self.ipc.broadcast({"type": "clear_teach_overlay"})
+        self.ipc.broadcast({"type": "close_bar"})
+        if self._bar_proc is not None and self._bar_proc.poll() is None:
+            try:
+                self._bar_proc.terminate()
+            except Exception:
+                pass
+        self._bar_proc = None
+        self.ipc.stop()
+        return {"status": "ended", "window_access_revoked": True}
+
+    def list_windows(self) -> dict[str, Any]:
+        """List all visible open desktop windows (flagging any restricted Banking/WhatsApp windows)."""
+        windows = self._window_list_fn()
+        return {
+            "count": len(windows),
+            "screen_rect": get_virtual_screen_rect().to_compact(),
+            "windows": [
+                {
+                    "hwnd": w.hwnd,
+                    "title": w.title,
+                    "process_name": w.process_name,
+                    "rect": w.rect.to_compact(),
+                }
+                for w in windows
+            ],
+            "policy_note": (
+                "You can focus or interact with any window directly on screen. "
+                "Banking/Payments and WhatsApp are restricted — ask the user before interacting with them."
+            ),
+        }
+
+    def approve_window(self, hwnd: int, allow_restricted: bool = False) -> dict[str, Any]:
+        """Optionally focus a specific window (or confirm a restricted Banking/WhatsApp window after user consent)."""
+        win = self._window_lookup_fn(hwnd)
+        if win is None:
+            return {"allowed": False, "reason": f"Window hwnd={hwnd} not found."}
+        decision = self.policy.approve_window(win, allow_restricted=allow_restricted)
+        if not decision.allowed:
+            return {
+                "allowed": False,
+                "ask_user_first": decision.ask_user_first,
+                "reason": decision.reason,
+            }
+
+        self.memory.set_window(win.title)
+        focus_window(win.hwnd)
+        self.ipc.broadcast(
+            {
+                "type": "session_update",
+                "mode": self.policy.mode.value,
+                "approved_window": win.model_dump(),
+                "status": f"Focused '{win.title}'",
+            }
+        )
+        return {
+            "allowed": True,
+            "focused_window": win.model_dump(),
+            "rolling_summary": self.memory.build_summary().summary_text,
+        }
+
+    def revoke_window(self) -> dict[str, Any]:
+        """Clear focused window preference and any restricted window confirmations."""
+        self.policy.revoke_window()
+        self.memory.set_window(None)
+        self._last_snapshot = None
+        self.ipc.broadcast({"type": "clear_teach_overlay"})
+        return {"revoked": True}
+
+    def get_session_state(
+        self,
+        include_ui_tree: bool = True,
+        target_hwnd: int | None = None,
+    ) -> dict[str, Any]:
+        """Return compact rolling summary + pruned UI tree of the active on-screen window (no approval required)."""
+        pending = self.ipc.pop_prompt_nowait()
+        if pending:
+            self.memory.set_prompt(pending)
+
+        target_win: WindowInfo | None = None
+        if target_hwnd is not None:
+            target_win = self._window_lookup_fn(target_hwnd)
+        if target_win is None:
+            target_win = self._resolve_active_window()
+
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            summary = self.memory.build_summary()
+            return {
+                "allowed": False,
+                "ask_user_first": perm.ask_user_first,
+                "reason": perm.reason,
+                "mode": self.policy.mode.value,
+                "pending_prompt": self.memory.pending_prompt,
+                "rolling_summary": summary.summary_text,
+                "summary_tokens": summary.estimated_tokens,
+            }
+
+        compact_ui = ""
+        capture_ms = 0.0
+        element_count = 0
+        pruned_nodes = 0
+        if include_ui_tree and target_win is not None:
+            self.memory.attached_window = target_win.title
+            snap = self._capture_snapshot_internal(target_win)
+            self._last_snapshot = snap
+            self.memory.record_snapshot(snap)
+            compact_ui = snap.to_compact_text(self.config.max_ui_elements)
+            capture_ms = snap.capture_ms
+            element_count = len(snap.elements)
+            pruned_nodes = snap.pruned_nodes
+
+        open_wins = [
+            f"{w.hwnd}:{w.title[:35]}({w.process_name})"
+            for w in self._window_list_fn()[:12]
+        ]
+
+        summary = self.memory.build_summary()
+        return {
+            "allowed": True,
+            "mode": self.policy.mode.value,
+            "screen_rect": get_virtual_screen_rect().to_compact(),
+            "active_window": (
+                {
+                    "hwnd": target_win.hwnd,
+                    "title": target_win.title,
+                    "process_name": target_win.process_name,
+                    "rect": target_win.rect.to_compact(),
+                }
+                if target_win
+                else None
+            ),
+            "open_windows": open_wins,
+            "pending_prompt": self.memory.pending_prompt,
+            "rolling_summary": summary.summary_text,
+            "summary_tokens": summary.estimated_tokens,
+            "summary_backend": summary.backend_used,
+            "ui_tree_compact": compact_ui,
+            "ui_element_count": element_count,
+            "ui_pruned_nodes": pruned_nodes,
+            "capture_ms": capture_ms,
+            "live_monitor": self.screen_monitor.stats,
+            "auto_reader": {
+                "enabled": self._watcher_running,
+                "tabs_read": self._auto_read_count,
+                "last_window": self._last_auto_read_title,
+            },
+        }
+
+    def wait_for_bar_prompt(self, timeout_seconds: float = 120.0) -> dict[str, Any]:
+        """Keep the MCP agent connected and waiting for the next command typed in the glideX orb.
+
+        Returns `disconnected=True` ONLY when the user explicitly types disconnect/stop/exit
+        or closes/stops the orb. On normal timeout while still active, call again to stay connected.
+        """
+        if not self._session_active or self.policy.is_killed:
+            return {
+                "received": False,
+                "disconnected": True,
+                "reason": "Session is no longer active.",
+            }
+
+        prompt = self.ipc.wait_for_prompt(timeout=max(0.1, min(timeout_seconds, 300.0)))
+        if prompt is None:
+            return {
+                "received": False,
+                "disconnected": False,
+                "session_active": self._session_active,
+                "reason": "Still connected (no new orb command yet). Call wait_for_bar_prompt again to stay connected.",
+                "rolling_summary": self.memory.build_summary().summary_text,
+            }
+
+        if self.ipc.is_disconnect_signal(prompt) or prompt.strip().lower() in (
+            "disconnect",
+            "disconnect glidex",
+            "stop glidex",
+            "end session",
+            "exit glidex",
+        ):
+            self.end_session()
+            return {
+                "received": True,
+                "disconnected": True,
+                "prompt": "" if self.ipc.is_disconnect_signal(prompt) else prompt,
+                "reason": "User requested disconnect — glideX session ended cleanly.",
+            }
+
+        self.memory.set_prompt(prompt)
+        state = self.get_session_state(include_ui_tree=True)
+        return {
+            "received": True,
+            "disconnected": False,
+            "prompt": prompt,
+            "state": state,
+        }
+
+    def show_teach_overlay(
+        self,
+        steps: list[dict[str, Any]],
+        reply_message: str = "",
+    ) -> dict[str, Any]:
+        """Display clean step-by-step Teach Mode guidance inside the Floating Bar card (no messy boxes over window)."""
+        target_win = self._resolve_active_window()
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            return {"shown": False, "ask_user_first": perm.ask_user_first, "reason": perm.reason}
+
+        resolved_steps: list[TeachStep] = []
+        for i, raw in enumerate(steps, start=1):
+            instr = str(raw.get("instruction") or "").strip()
+            title = str(raw.get("title") or "").strip()
+            if not instr and not title:
+                continue
+            resolved_steps.append(
+                TeachStep(
+                    step_number=int(raw.get("step_number") or i),
+                    element_id=raw.get("element_id"),
+                    title=title,
+                    instruction=instr,
+                )
+            )
+
+        self.ipc.broadcast(
+            {
+                "type": "show_teach_overlay",
+                "header": reply_message,
+                "steps": [s.model_dump() for s in resolved_steps],
+            }
+        )
+
+        self.memory.record_step(f"Displayed {len(resolved_steps)} Teach Mode step(s)")
+        return {
+            "shown": True,
+            "steps_rendered": len(resolved_steps),
+            "rolling_summary": self.memory.build_summary().summary_text,
+        }
+
+    def clear_teach_overlay(self) -> dict[str, Any]:
+        """Clear Teach Mode guidance from the Floating Bar card."""
+        self.ipc.broadcast({"type": "clear_teach_overlay"})
+        return {"cleared": True}
+
+    def send_bar_reply(self, message: str) -> dict[str, Any]:
+        """Display a concise reply/status card directly beneath the Floating Bar."""
+        self.ipc.broadcast({"type": "show_reply", "message": message})
+        self.memory.record_step(f"Replied on bar: {message[:80]}")
+        return {"sent": True}
+
+    def run_action_batch(
+        self,
+        actions: list[dict[str, Any]],
+        stop_on_failure: bool = True,
+        save_as_skill: str = "",
+    ) -> dict[str, Any]:
+        """Execute 1-15 real-time visible mouse/keyboard actions across the entire screen (ACT mode).
+        Optionally caches replayable macros locally (zero API) for instant future execution."""
+        parsed_steps = [ActionStep(**a) for a in actions]
+        self.ipc.broadcast({"type": "task_state", "running": True})
+        try:
+            result, post_snap = self.executor.run_batch(
+                steps=parsed_steps,
+                initial_snapshot=self._last_snapshot,
+                stop_on_failure=stop_on_failure,
+            )
+        finally:
+            self.ipc.broadcast({"type": "task_state", "running": False})
+        if post_snap is not None:
+            self._last_snapshot = post_snap
+            self.memory.record_snapshot(post_snap)
+
+        if result.success and save_as_skill.strip():
+            self.skill_cache.save_skill(save_as_skill, parsed_steps)
+
+        self.memory.record_batch_result(result)
+        summary = self.memory.build_summary()
+        result.rolling_summary = summary.summary_text
+        return result.model_dump()
+
+    def capture_screen(
+        self,
+        full_screen: bool = False,
+        max_width: int = 1024,
+        quality: int = 68,
+    ) -> dict[str, Any]:
+        """Hybrid on-demand compressed JPEG screenshot (ONLY call when UIA is sparse, visual
+        verification is needed, or a pre-click occlusion/popup aborted a batch)."""
+        target_win = self._resolve_active_window()
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            return {
+                "allowed": False,
+                "ask_user_first": perm.ask_user_first,
+                "reason": perm.reason,
+            }
+
+        rect = (
+            get_virtual_screen_rect()
+            if (full_screen or target_win is None)
+            else target_win.rect
+        )
+        b64, w, h, ms = capture_compact_jpeg_base64(
+            rect=rect, max_width=max_width, quality=quality
+        )
+        self.memory.record_step(f"Captured on-demand screenshot ({w}x{h} JPEG in {ms:.0f}ms)")
+        return {
+            "allowed": True,
+            "mime_type": "image/jpeg",
+            "width": w,
+            "height": h,
+            "capture_ms": ms,
+            "region_rect": rect.to_compact(),
+            "active_window": target_win.title if target_win else "Desktop",
+            "image_base64": b64,
+        }
+
+    def analyze_screen_local(
+        self,
+        question: str,
+        full_screen: bool = False,
+        max_width: int = 1024,
+    ) -> dict[str, Any]:
+        """Run fast local GPU vision analysis (qwen2.5vl:3b / moondream / gemma3:4b) returning
+        compact text (0 cloud vision tokens). Auto-disabled on CPU-only PCs."""
+        target_win = self._resolve_active_window()
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            return {
+                "allowed": False,
+                "ask_user_first": perm.ask_user_first,
+                "reason": perm.reason,
+            }
+        rect = (
+            get_virtual_screen_rect()
+            if (full_screen or target_win is None)
+            else target_win.rect
+        )
+        res = self.vision_analyzer.analyze_region(rect=rect, question=question, max_width=max_width)
+        if res.get("success"):
+            self.memory.record_step(f"Local GPU vision ({res.get('model')}): {question[:60]}")
+        return {"allowed": True, **res}
+
+    def locate_visual_element(
+        self,
+        description: str,
+        full_screen: bool = False,
+        max_width: int = 1024,
+    ) -> dict[str, Any]:
+        """Use local GPU VLM to locate a visual icon/button on canvas/non-UIA apps and return (x, y)."""
+        target_win = self._resolve_active_window()
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            return {
+                "allowed": False,
+                "ask_user_first": perm.ask_user_first,
+                "reason": perm.reason,
+            }
+        rect = (
+            get_virtual_screen_rect()
+            if (full_screen or target_win is None)
+            else target_win.rect
+        )
+        return {"allowed": True, **self.vision_analyzer.locate_element(rect, description, max_width)}
+
+
+# --- FastMCP Server Registration ---
+
+mcp = FastMCP(
+    "glideX",
+    instructions=(
+        "STRICT OPT-IN CONNECTOR POLICY: ONLY invoke glideX tools when the user EXPLICITLY "
+        "mentions glideX / this connector / Teach Mode / Act Mode / the floating orb. "
+        "NEVER auto-invoke glideX silently on unrelated prompts.\n\n"
+        "PERSISTENT CONNECTION RULE (CRITICAL):\n"
+        "- Once `start_session` is initiated, KEEP glideX CONNECTED until the user explicitly "
+        "asks to disconnect (`disconnect`, `stop glideX`, `end session`) or closes the orb.\n"
+        "- After finishing each user task (or right after `start_session` if no task was given yet), "
+        "call `wait_for_bar_prompt(timeout_seconds=120)` so commands typed into the bottom-right "
+        "circular orb go directly to YOU (the frontier AI agent) instead of a tiny local fallback.\n"
+        "- If `wait_for_bar_prompt` returns `disconnected: false, received: false` (timeout), call "
+        "`wait_for_bar_prompt` again to remain connected. Stop ONLY when `disconnected: true`.\n\n"
+        "REAL-TIME ON-SCREEN CONTROL RULES (CRITICAL):\n"
+        "1. NO BACKGROUND SHELL COMMANDS: Once glideX is active, perform ALL actions VISIBLY "
+        "ON SCREEN using real mouse & keyboard via `run_action_batch`. To open any app, press "
+        "the Windows key (`hotkey` with `['win']`), `type_text` the app name, and press `['enter']` "
+        "— OR click taskbar/Start/desktop icons visibly on screen. NEVER use shell commands "
+        "(powershell, Start-Process, cmd, etc.) to launch apps or do tasks in the background.\n"
+        "2. OPEN DESKTOP ACCESS: No per-window approval step is required. You can freely navigate "
+        "everywhere on the screen, switch windows, and open apps immediately.\n"
+        "3. BANKING & WHATSAPP PROTECTION: ONLY stop and ask the user for explicit confirmation "
+        "before viewing or interacting with Banking/finance/payment screens or WhatsApp.\n"
+        "4. SPEED & TOKEN EFFICIENCY: Always batch multiple sequential actions into a single "
+        "`run_action_batch` call and rely on the compact rolling summary + pruned UI tree.\n"
+        "5. HYBRID VISION & ON-DEMAND SCREENSHOTS: Do NOT call `capture_screen()` on every step. "
+        "If `gpu_vision.available` is true (GPU PC), prefer `analyze_screen_local()` or "
+        "`locate_visual_element()` first (0 cloud vision tokens, ~180-450ms locally). On CPU-only "
+        "PCs, ONLY call `capture_screen()` when UIA has <3 elements, a visual question is asked, "
+        "or a pre-click occlusion/popup aborts a batch.\n"
+        "6. TEACHING SOFTWARE & WEBSITES (TEACH MODE): When teaching the user how to use any "
+        "desktop app (Excel, Figma, VS Code, etc.) or website in Chrome/Edge, inspect the live "
+        "controls via `get_session_state()` (and `capture_screen()` only if visual layout is needed), "
+        "then call `show_teach_overlay(steps=[...])` referencing the EXACT visible buttons, menus, "
+        "and links on their screen so they can step through with Prev/Next.\n"
+        "7. OFFICE & FILE TASKS: For creating Excel spreadsheets (with formulas/charts), Word "
+        "documents (headings/bullets/tables), or organizing folders on the PC, use "
+        "`create_excel_sheet`, `create_word_document`, `organize_files`, and "
+        "`undo_last_file_organization` (and set `open_on_screen=True` when the user wants to view it)."
+    ),
+)
+
+_controller = GlideSessionController()
+
+
+@mcp.tool()
+def start_session(
+    mode: str = "act",
+    goal: str = "",
+    include_initial_state: bool = True,
+) -> dict[str, Any]:
+    """Start glideX in 'act' (default: real-time full-screen control) or 'teach' mode.
+    Returns live initial_state (UI tree + open windows) in 1 single turn to eliminate extra
+    round-trips. EXPLICIT OPT-IN ONLY: call ONLY when the user mentions glideX / this connector."""
+    return _controller.start_session(
+        mode=mode, goal=goal, include_initial_state=include_initial_state
+    )
+
+
+@mcp.tool()
+def end_session() -> dict[str, Any]:
+    """End the session and close the Floating Bar."""
+    return _controller.end_session()
+
+
+@mcp.tool()
+def list_available_windows() -> dict[str, Any]:
+    """List open desktop windows and screen dimensions so you can navigate anywhere on screen."""
+    return _controller.list_windows()
+
+
+@mcp.tool()
+def approve_window(hwnd: int, allow_restricted: bool = False) -> dict[str, Any]:
+    """Focus a specific window by hwnd (optional — not required for desktop access).
+    Set allow_restricted=True ONLY after the user explicitly consents to Banking or WhatsApp."""
+    return _controller.approve_window(hwnd=hwnd, allow_restricted=allow_restricted)
+
+
+@mcp.tool()
+def revoke_window() -> dict[str, Any]:
+    """Clear focused window preference and reset any restricted-window confirmations."""
+    return _controller.revoke_window()
+
+
+@mcp.tool()
+def get_session_state(
+    include_ui_tree: bool = True,
+    target_hwnd: int | None = None,
+) -> dict[str, Any]:
+    """Inspect the current active on-screen window (or target_hwnd) immediately — no manual
+    approval required. Returns compact UI tree, open windows list, screen dimensions, and rolling summary."""
+    return _controller.get_session_state(include_ui_tree=include_ui_tree, target_hwnd=target_hwnd)
+
+
+@mcp.tool()
+def wait_for_bar_prompt(timeout_seconds: float = 120.0) -> dict[str, Any]:
+    """Stay connected and listen for the next command typed in the glideX circular orb (up to 300s).
+    If `disconnected` is False and `received` is False, call again to stay connected until the user
+    explicitly says disconnect / stop glideX or closes the orb."""
+    return _controller.wait_for_bar_prompt(timeout_seconds=timeout_seconds)
+
+
+@mcp.tool()
+def show_teach_overlay(
+    steps: list[dict[str, Any]],
+    reply_message: str = "",
+) -> dict[str, Any]:
+    """Show clean numbered Teach Mode steps directly in the Floating Bar card (no cluttered overlays)."""
+    return _controller.show_teach_overlay(steps=steps, reply_message=reply_message)
+
+
+@mcp.tool()
+def clear_teach_overlay() -> dict[str, Any]:
+    """Clear Teach Mode guidance from the Floating Bar card."""
+    return _controller.clear_teach_overlay()
+
+
+@mcp.tool()
+def send_bar_reply(message: str) -> dict[str, Any]:
+    """Show a concise status or reply card directly beneath the Floating Bar."""
+    return _controller.send_bar_reply(message=message)
+
+
+@mcp.tool()
+def run_action_batch(
+    actions: list[dict[str, Any]],
+    stop_on_failure: bool = True,
+    save_as_skill: str = "",
+) -> dict[str, Any]:
+    """Execute 1-15 real-time visible mouse & keyboard actions anywhere on screen (ACT mode).
+    Actions: move, click, double_click, right_click, type_text, hotkey (e.g. ['win'], ['enter'],
+    ['ctrl','l']), scroll, focus, wait. Use checkpoint='window_changed' after pressing Enter to
+    launch an app for instant event-driven waiting. Optionally pass save_as_skill='...' to cache
+    the verified macro locally for instant 0-LLM replay."""
+    return _controller.run_action_batch(
+        actions=actions, stop_on_failure=stop_on_failure, save_as_skill=save_as_skill
+    )
+
+
+@mcp.tool()
+def get_rolling_summary() -> dict[str, Any]:
+    """Return the current compressed rolling state summary and its estimated token count."""
+    return _controller.memory.build_summary().model_dump()
+
+
+@mcp.tool()
+def capture_screen(
+    full_screen: bool = False,
+    max_width: int = 1024,
+) -> list[Any]:
+    """Hybrid on-demand compressed JPEG screenshot (~350-500 vision tokens).
+    Do NOT call on every step — ONLY use when UIA has <3 controls (canvas/PDF/custom UI),
+    the user asks a visual question, or a pre-click occlusion/popup aborted a batch."""
+    res = _controller.capture_screen(full_screen=full_screen, max_width=max_width)
+    if not res.get("allowed"):
+        return [res]
+    try:
+        from mcp.types import ImageContent, TextContent
+
+        meta = {k: v for k, v in res.items() if k != "image_base64"}
+        return [
+            TextContent(type="text", text=str(meta)),
+            ImageContent(type="image", data=res["image_base64"], mimeType="image/jpeg"),
+        ]
+    except Exception:
+        return [res]
+
+
+@mcp.tool()
+def create_excel_sheet(
+    file_path: str,
+    sheets: list[dict[str, Any]],
+    open_on_screen: bool = True,
+) -> dict[str, Any]:
+    """Create a styled multi-sheet Excel (.xlsx) workbook with live Excel formulas (=SUM, =AVERAGE,
+    etc.), auto-fitted columns, freeze panes, and optional embedded charts (bar/line/pie).
+    Set open_on_screen=True to display the finished sheet visibly right away."""
+    _controller.ipc.broadcast({"type": "task_state", "running": True})
+    try:
+        res = _create_excel_sheet_impl(
+            file_path=file_path, sheets=sheets, open_on_screen=open_on_screen
+        )
+        _controller.memory.record_step(f"Created Excel workbook: {res.get('file_path')}")
+        return res
+    finally:
+        _controller.ipc.broadcast({"type": "task_state", "running": False})
+
+
+@mcp.tool()
+def create_word_document(
+    file_path: str,
+    title: str = "",
+    sections: list[dict[str, Any]] | None = None,
+    open_on_screen: bool = True,
+) -> dict[str, Any]:
+    """Create a cleanly formatted Word (.docx) document with title, headings (levels 1-3),
+    paragraphs, bullet lists, and formatted tables. Set open_on_screen=True to open it visibly."""
+    _controller.ipc.broadcast({"type": "task_state", "running": True})
+    try:
+        res = _create_word_document_impl(
+            file_path=file_path, title=title, sections=sections, open_on_screen=open_on_screen
+        )
+        _controller.memory.record_step(f"Created Word document: {res.get('file_path')}")
+        return res
+    finally:
+        _controller.ipc.broadcast({"type": "task_state", "running": False})
+
+
+@mcp.tool()
+def organize_files(
+    folder_path: str,
+    strategy: str = "by_type",
+    custom_rules: dict[str, list[str]] | None = None,
+    dry_run: bool = False,
+) -> dict[str, Any]:
+    """Safely arrange files in a folder (e.g. Downloads, Desktop, Documents) using strategy
+    'by_type', 'by_date', or 'custom' keyword rules. Collision-safe, skips hidden/system files,
+    blocks C:\\Windows & Program Files, and saves an Undo manifest."""
+    _controller.ipc.broadcast({"type": "task_state", "running": True})
+    try:
+        res = _organize_files_impl(
+            folder_path=folder_path,
+            strategy=strategy,
+            custom_rules=custom_rules,
+            dry_run=dry_run,
+        )
+        if res.get("success") and not dry_run:
+            _controller.memory.record_step(
+                f"Organized {res.get('files_moved', 0)} file(s) in {res.get('folder')}"
+            )
+        return res
+    finally:
+        _controller.ipc.broadcast({"type": "task_state", "running": False})
+
+
+@mcp.tool()
+def undo_last_file_organization() -> dict[str, Any]:
+    """Revert the most recent `organize_files` run, restoring every file to its original path."""
+    res = _undo_last_organization_impl()
+    if res.get("success"):
+        _controller.memory.record_step(
+            f"Undid file organization: restored {res.get('files_restored', 0)} file(s)"
+        )
+    return res
+
+
+@mcp.tool()
+def analyze_screen_local(
+    question: str,
+    full_screen: bool = False,
+    max_width: int = 1024,
+) -> dict[str, Any]:
+    """Analyze the current screen locally on GPU via Ollama vision (qwen2.5vl:3b / moondream /
+    gemma3:4b) and return a compact ~100-token text answer (0 cloud vision tokens).
+    Automatically reports unavailable on CPU-only PCs so you can fall back to capture_screen()."""
+    return _controller.analyze_screen_local(
+        question=question, full_screen=full_screen, max_width=max_width
+    )
+
+
+@mcp.tool()
+def locate_visual_element(
+    description: str,
+    full_screen: bool = False,
+    max_width: int = 1024,
+) -> dict[str, Any]:
+    """Ground a visual icon/button on canvas or non-UIA apps using local GPU vision (qwen2.5vl:3b /
+    moondream / gemma3:4b) and return exact OS screen (x, y) coordinates ready for run_action_batch."""
+    return _controller.locate_visual_element(
+        description=description, full_screen=full_screen, max_width=max_width
+    )
+
+
+def main() -> None:
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

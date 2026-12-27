@@ -1,0 +1,20 @@
+{
+  "mcpServers": {
+    "glideX": {
+      "command": "uv",
+      "args": [
+        "--directory",
+        "C:/Users/ARINDAM BHOWMICK/Documents/glideX",
+        "run",
+        "glidex"
+      ],
+      "env": {
+        "GLIDE_LLM_BACKEND": "auto",
+        "GLIDE_OLLAMA_MODEL": "qwen2.5:0.5b",
+        "GLIDE_AUTO_START_OLLAMA": "true",
+        "GLIDE_VISION_BACKEND": "auto",
+        "GLIDE_OLLAMA_VISION_MODEL": "qwen2.5vl:3b"
+      }
+    }
+  }
+}

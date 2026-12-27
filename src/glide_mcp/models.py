@@ -1,0 +1,171 @@
+"""Core Pydantic data models for Glide MCP."""
+
+from __future__ import annotations
+
+from enum import Enum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class SessionMode(str, Enum):
+    TEACH = "teach"  # Strictly read-only perception + click-through visual guides
+    ACT = "act"      # Scoped input execution inside the approved window only
+
+
+class BoundingBox(BaseModel):
+    left: int
+    top: int
+    right: int
+    bottom: int
+
+    @property
+    def width(self) -> int:
+        return max(0, self.right - self.left)
+
+    @property
+    def height(self) -> int:
+        return max(0, self.bottom - self.top)
+
+    @property
+    def center(self) -> tuple[int, int]:
+        return ((self.left + self.right) // 2, (self.top + self.bottom) // 2)
+
+    def contains_point(self, x: int, y: int) -> bool:
+        return self.left <= x <= self.right and self.top <= y <= self.bottom
+
+    def clamp_point(self, x: int, y: int) -> tuple[int, int]:
+        cx = min(max(x, self.left), self.right)
+        cy = min(max(y, self.top), self.bottom)
+        return (cx, cy)
+
+    def to_compact(self) -> list[int]:
+        return [self.left, self.top, self.right, self.bottom]
+
+
+class WindowInfo(BaseModel):
+    hwnd: int
+    title: str
+    process_name: str
+    pid: int = 0
+    rect: BoundingBox
+    is_visible: bool = True
+    is_minimized: bool = False
+    is_blocked: bool = False
+    block_reason: str | None = None
+
+
+class UIElement(BaseModel):
+    id: str = Field(..., description="Short stable ID within snapshot, e.g. e1, e2")
+    role: str = Field(..., description="Control type, e.g. Button, Edit, MenuItem")
+    name: str = ""
+    value: str | None = None
+    bbox: BoundingBox
+    enabled: bool = True
+    source: Literal["uia", "ocr"] = "uia"
+
+    def to_compact_line(self) -> str:
+        """Ultra-compact 1-line token-efficient representation."""
+        val_part = f' val="{self.value[:40]}"' if self.value else ""
+        dis_part = " [disabled]" if not self.enabled else ""
+        cx, cy = self.bbox.center
+        return f'{self.id}|{self.role}|"{self.name[:60]}"{val_part}@({cx},{cy}){dis_part}'
+
+
+class UISnapshot(BaseModel):
+    window: WindowInfo
+    elements: list[UIElement] = Field(default_factory=list)
+    perception_source: Literal["uia", "ocr", "hybrid"] = "uia"
+    capture_ms: float = 0.0
+    total_raw_nodes: int = 0
+    pruned_nodes: int = 0
+    timestamp: float = 0.0
+
+    def to_compact_text(self, max_elements: int = 80) -> str:
+        lines = [
+            f'WINDOW: "{self.window.title}" ({self.window.process_name}) '
+            f'rect={self.window.rect.to_compact()} src={self.perception_source}'
+        ]
+        for el in self.elements[:max_elements]:
+            lines.append(el.to_compact_line())
+        if len(self.elements) > max_elements:
+            lines.append(f"... (+{len(self.elements) - max_elements} more elements)")
+        return "\n".join(lines)
+
+
+class ActionType(str, Enum):
+    MOVE = "move"
+    CLICK = "click"
+    DOUBLE_CLICK = "double_click"
+    RIGHT_CLICK = "right_click"
+    TYPE_TEXT = "type_text"
+    HOTKEY = "hotkey"
+    SCROLL = "scroll"
+    WAIT = "wait"
+    FOCUS = "focus"
+
+
+class CheckpointType(str, Enum):
+    NONE = "none"
+    UI_CHANGED = "ui_changed"
+    WINDOW_CHANGED = "window_changed"
+    ELEMENT_PRESENT = "element_present"
+    TEXT_PRESENT = "text_present"
+
+
+class ActionStep(BaseModel):
+    action: ActionType
+    element_id: str | None = None
+    target_hwnd: int | None = None
+    x: int | None = None
+    y: int | None = None
+    text: str | None = None
+    keys: list[str] | None = None
+    scroll_delta: int | None = None
+    wait_ms: int = Field(default=60, ge=0, le=10000)
+    checkpoint: CheckpointType = CheckpointType.NONE
+    checkpoint_value: str | None = None
+    allow_destructive: bool = False
+    description: str = ""
+
+
+class StepOutcome(BaseModel):
+    index: int
+    action: ActionType
+    status: Literal["ok", "failed", "blocked", "aborted"]
+    duration_ms: float = 0.0
+    detail: str = ""
+    diff_score: float | None = None
+
+
+class BatchResult(BaseModel):
+    success: bool
+    steps_executed: int
+    steps_total: int
+    total_duration_ms: float
+    aborted_reason: str | None = None
+    outcomes: list[StepOutcome] = Field(default_factory=list)
+    rolling_summary: str = ""
+    post_snapshot_compact: str = ""
+
+
+class TeachStep(BaseModel):
+    step_number: int = 1
+    element_id: str | None = None
+    bbox: BoundingBox | None = None
+    title: str = ""
+    instruction: str
+    accent_color: str = "#38BDF8"  # Crisp sky blue for Teach highlights
+
+
+class RollingSummary(BaseModel):
+    goal: str = ""
+    mode: SessionMode = SessionMode.TEACH
+    attached_window: str | None = None
+    completed_steps: list[str] = Field(default_factory=list)
+    last_observation: str = ""
+    pending_prompt: str | None = None
+    summary_text: str = ""
+    backend_used: str = "deterministic"
+    estimated_tokens: int = 0
+    generation_ms: float = 0.0
