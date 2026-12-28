@@ -37,6 +37,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import QApplication, QWidget
 
 from glide_mcp.models import TeachStep
+from glide_mcp.perception.hittest import relocate_element_in_window
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -144,9 +145,19 @@ class _PassiveMouseActivityWatcher:
         u32.CallNextHookEx.restype = LRESULT
         u32.UnhookWindowsHookEx.argtypes = [wt.HHOOK]
         u32.UnhookWindowsHookEx.restype = wt.BOOL
+        u32.GetWindowRect.argtypes = [wt.HWND, ctypes.POINTER(wt.RECT)]
+        u32.GetWindowRect.restype = wt.BOOL
 
         self._thread_id = int(k32.GetCurrentThreadId())
         hook = None
+
+        def _is_point_in_bar(px: int, py: int) -> bool:
+            if not self._bar_hwnd:
+                return False
+            r = wt.RECT()
+            if u32.GetWindowRect(self._bar_hwnd, ctypes.byref(r)):
+                return r.left <= px <= r.right and r.top <= py <= r.bottom
+            return False
 
         def _proc(n_code: int, w_param: int, l_param: int) -> int:
             if n_code >= 0 and l_param and w_param in (
@@ -157,10 +168,7 @@ class _PassiveMouseActivityWatcher:
             ):
                 try:
                     info = ctypes.cast(l_param, ctypes.POINTER(_MSLL)).contents
-                    child = u32.WindowFromPoint(info.pt)
-                    root = u32.GetAncestor(child, _GA_ROOT) if child else 0
-                    # Allow user to scroll inside the glideX reply card or click Prev/Next on the bar!
-                    if not (self._bar_hwnd and (child == self._bar_hwnd or root == self._bar_hwnd)):
+                    if not _is_point_in_bar(int(info.pt.x), int(info.pt.y)):
                         self._on_dismiss()
                 except Exception:
                     pass
@@ -211,6 +219,8 @@ class TeachOverlayWindow(QWidget):
         self._anim_start: float = time.monotonic()
         self._fade_out_start: float | None = None
         self._max_idle_seconds: float = 25.0
+        self._last_drift_check: float = 0.0
+        self._drift_checking: bool = False
 
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS smooth pointer animation
@@ -309,6 +319,35 @@ class TeachOverlayWindow(QWidget):
             if self._target_initial_rect and cur_rect != self._target_initial_rect:
                 self.fade_out_and_clear()
                 return
+
+        # Check every 280ms if the target button itself moved (e.g. touchpad scroll, scrollbar drag,
+        # PageDown/Space/Arrow keys) — catches 100% of scroll methods!
+        if (
+            IS_WINDOWS
+            and self._target_hwnd
+            and not self._drift_checking
+            and (now - self._last_drift_check) >= 0.28
+            and (now - self._anim_start) >= 0.35
+        ):
+            step0 = self._steps[0]
+            if step0.target_name and step0.bbox is not None:
+                self._last_drift_check = now
+                self._drift_checking = True
+                orig_cx, orig_cy = step0.bbox.center
+                hwnd_snap = self._target_hwnd
+                name_snap = step0.target_name
+
+                def _check_drift() -> None:
+                    try:
+                        live_bb = relocate_element_in_window(hwnd_snap, name_snap, None, hard_timeout_s=0.22)
+                        if live_bb is not None:
+                            ncx, ncy = live_bb.center
+                            if abs(ncx - orig_cx) > 12 or abs(ncy - orig_cy) > 12:
+                                self._dismiss_requested.emit()
+                    finally:
+                        self._drift_checking = False
+
+                threading.Thread(target=_check_drift, daemon=True).start()
 
         if not self._is_target_window_active():
             if self.isVisible():

@@ -138,6 +138,64 @@ def relocate_element_in_window(
     return None
 
 
+def scroll_element_into_view_and_locate(
+    hwnd: int,
+    expected_name: str,
+    hard_timeout_s: float = 0.55,
+) -> BoundingBox | None:
+    """Find `expected_name` inside `hwnd`, call native UIA ScrollItemPattern.ScrollIntoView()
+    so the page scrolls back to that element, and return its fresh on-screen BoundingBox."""
+    if not IS_WINDOWS or not hwnd or not expected_name:
+        return None
+    import threading
+    import time
+
+    result_box: list[BoundingBox | None] = []
+    done_evt = threading.Event()
+
+    def _worker() -> None:
+        try:
+            import comtypes.client
+
+            uia, _cr, _cond = _get_thread_uia_client()
+            root = uia.ElementFromHandle(int(hwnd))
+            if root is None:
+                return
+            name_cond = uia.CreatePropertyCondition(30005, expected_name)
+            found = root.FindFirst(4, name_cond)
+            if found is None:
+                return
+            # UIA_ScrollItemPatternId = 10017
+            try:
+                mod = comtypes.client.GetModule("UIAutomationCore.dll")
+                pat = found.GetCurrentPattern(10017)
+                if pat is not None:
+                    scroll_item = pat.QueryInterface(mod.IUIAutomationScrollItemPattern)
+                    scroll_item.ScrollIntoView()
+                    time.sleep(0.08)  # let browser repaint after scroll
+            except Exception:
+                pass
+            rect = found.CurrentBoundingRectangle
+            if rect.right > rect.left and rect.bottom > rect.top:
+                result_box.append(
+                    BoundingBox(
+                        left=int(rect.left),
+                        top=int(rect.top),
+                        right=int(rect.right),
+                        bottom=int(rect.bottom),
+                    )
+                )
+        except Exception:
+            pass
+        finally:
+            done_evt.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    if done_evt.wait(timeout=max(0.2, hard_timeout_s)) and result_box:
+        return result_box[0]
+    return None
+
+
 def is_element_match(expected_name: str, actual_name: str) -> bool:
     """Fuzzy match between expected UIA element name and live ElementFromPoint name."""
     exp = " ".join((expected_name or "").strip().lower().split())

@@ -175,6 +175,7 @@ class BatchResult(BaseModel):
 class TeachStep(BaseModel):
     step_number: int = 1
     element_id: str | None = None
+    target_name: str = ""
     bbox: BoundingBox | None = None
     title: str = ""
     instruction: str

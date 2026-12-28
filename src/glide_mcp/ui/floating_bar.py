@@ -43,6 +43,7 @@ from glide_mcp.executor.direct_agent import DirectOnScreenAgent
 from glide_mcp.ipc import LocalIPCClient
 from glide_mcp.memory.local_llm import DeterministicBackend, LocalLLMBackend, OllamaBackend
 from glide_mcp.models import SessionMode, TeachStep, UISnapshot, WindowInfo
+from glide_mcp.perception.hittest import scroll_element_into_view_and_locate
 from glide_mcp.perception.uia import extract_uia_snapshot
 from glide_mcp.perception.windows import get_foreground_window, list_visible_windows
 from glide_mcp.security import SecurityPolicyEngine
@@ -963,8 +964,12 @@ class GlideFloatingBar(QWidget):
         else:
             self.teach_nav.hide()
         self.show_reply("\n".join(lines), keep_teach_nav=(total > 1))
-        # Point the sleek animated click-through vector arrow at the active step's button
-        # (strictly visible ONLY when the taught target window is active!)
+        # Auto-scroll the webpage back to the target element if the user scrolled away,
+        # then point the animated curved arrow at its fresh on-screen position!
+        if step.target_name and self._teach_target_hwnd:
+            fresh_bb = scroll_element_into_view_and_locate(self._teach_target_hwnd, step.target_name)
+            if fresh_bb is not None:
+                step.bbox = fresh_bb
         if step.bbox is not None:
             self._teach_overlay.set_steps(
                 [step],

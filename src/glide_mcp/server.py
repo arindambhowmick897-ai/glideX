@@ -816,6 +816,7 @@ class GlideSessionController:
             if not instr and not title:
                 continue
             eid = raw.get("element_id")
+            target_name = str(raw.get("target_name") or "").strip()
             bbox: BoundingBox | None = None
             if isinstance(raw.get("bbox"), dict):
                 try:
@@ -824,6 +825,8 @@ class GlideSessionController:
                     bbox = None
             elif eid and eid in el_map:
                 bbox = el_map[eid].bbox
+                if not target_name:
+                    target_name = el_map[eid].name
             elif raw.get("x") is not None and raw.get("y") is not None:
                 cx, cy = int(raw["x"]), int(raw["y"])
                 bbox = BoundingBox(left=cx - 24, top=cy - 14, right=cx + 24, bottom=cy + 14)
@@ -832,6 +835,7 @@ class GlideSessionController:
                 TeachStep(
                     step_number=int(raw.get("step_number") or i),
                     element_id=eid,
+                    target_name=target_name,
                     bbox=bbox,
                     title=title,
                     instruction=instr,
