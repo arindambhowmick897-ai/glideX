@@ -377,3 +377,51 @@ def test_pause_and_redirect_mid_task_and_skip_post_snapshot(monkeypatch):
         ctrl.end_session()
 
 
+def test_window_changed_ignores_transient_start_menu_and_waits_for_target():
+    """WINDOW_CHANGED must skip transient explorer.exe/SearchHost windows until real app loads."""
+    start_win = WindowInfo(hwnd=1, title="Search", process_name="SearchHost.exe", rect=BoundingBox(left=0, top=0, right=600, bottom=700))
+    transient_explorer = WindowInfo(hwnd=2, title="explorer.exe", process_name="explorer.exe", rect=BoundingBox(left=0, top=0, right=0, bottom=0))
+    excel_win = WindowInfo(hwnd=3, title="Excel", process_name="EXCEL.EXE", rect=BoundingBox(left=0, top=0, right=1920, bottom=1160))
+
+    sequence = [start_win, start_win, start_win, transient_explorer, transient_explorer, excel_win, excel_win]
+    idx = {"i": 0}
+
+    def _fg():
+        i = min(idx["i"], len(sequence) - 1)
+        idx["i"] += 1
+        return sequence[i]
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    ex = BatchExecutor(
+        policy=SecurityPolicyEngine(),
+        driver=_MockDriver(),
+        snapshot_fn=lambda w: UISnapshot(window=w, elements=[]),
+        cursor_fn=lambda: (400, 400),
+        foreground_fn=_fg,
+    )
+    res, post_snap = ex.run_batch(
+        [
+            ActionStep(
+                action=ActionType.HOTKEY,
+                keys=["enter"],
+                wait_ms=1500,
+                checkpoint=CheckpointType.WINDOW_CHANGED,
+                checkpoint_value="excel",
+            )
+        ]
+    )
+    assert res.success is True
+    assert post_snap is not None
+    assert post_snap.window.process_name == "EXCEL.EXE"
+
+
+

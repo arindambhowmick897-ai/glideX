@@ -312,18 +312,43 @@ class BatchExecutor:
                         break
                     continue
 
-                # Event-driven WINDOW_CHANGED wait: proceeds the millisecond the new window opens
+                # Event-driven WINDOW_CHANGED wait: proceeds the millisecond the real target app opens
+                # (ignores transient Start Menu / Search / empty-rect shell windows during app launch)
                 if step.checkpoint == CheckpointType.WINDOW_CHANGED:
                     max_wait_s = max(0.15, (step.wait_ms or 1200) / 1000.0)
                     deadline = time.perf_counter() + max_wait_s
+                    needle = (step.checkpoint_value or "").strip().lower()
+                    transient_procs = (
+                        "searchhost.exe",
+                        "shellexperiencehost.exe",
+                        "startmenuexperiencehost.exe",
+                        "textinputhost.exe",
+                    )
                     while time.perf_counter() < deadline:
                         if self.policy.is_killed or self.policy.is_paused:
                             break
                         now_win = self._foreground_fn()
                         if now_win is not None and now_win.hwnd != before_hwnd:
-                            time.sleep(0.06)
+                            proc = (now_win.process_name or "").strip().lower()
+                            title = (now_win.title or "").strip().lower()
+                            is_empty_rect = now_win.rect.width <= 0 or now_win.rect.height <= 0
+                            is_transient_shell = (
+                                proc in transient_procs
+                                or is_empty_rect
+                                or (
+                                    proc == "explorer.exe"
+                                    and title in ("", "explorer.exe", "search", "program manager", "start")
+                                )
+                            )
+                            if is_transient_shell:
+                                time.sleep(0.025)
+                                continue
+                            if needle and needle not in title and needle not in proc:
+                                time.sleep(0.025)
+                                continue
+                            time.sleep(0.15)
                             break
-                        time.sleep(0.015)
+                        time.sleep(0.02)
                 elif step.wait_ms > 0 and not use_live_monitor:
                     time.sleep(step.wait_ms / 1000.0)
 
