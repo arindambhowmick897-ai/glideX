@@ -170,6 +170,8 @@ class TeachOverlayWindow(QWidget):
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setOpacity(0.15 + 0.85 * ease_in)
         origin = self.geometry().topLeft()
+        # Convert Win32 physical pixel coordinates (e.g. 1920x1200) -> Qt logical DIPs (e.g. 1536x960 at 125% DPI)
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
 
         for step in self._steps:
             if step.bbox is None:
@@ -180,11 +182,22 @@ class TeachOverlayWindow(QWidget):
             accent_deep = QColor("#0284C7")
 
             local_rect = QRectF(
-                step.bbox.left - origin.x(),
-                step.bbox.top - origin.y(),
-                max(12.0, float(step.bbox.width)),
-                max(12.0, float(step.bbox.height)),
+                (step.bbox.left / dpr) - origin.x(),
+                (step.bbox.top / dpr) - origin.y(),
+                max(10.0, float(step.bbox.width) / dpr),
+                max(10.0, float(step.bbox.height) / dpr),
             )
+            # Clamp into visible screen bounds in case a control sits partially off-edge
+            local_rect = local_rect.intersected(QRectF(4.0, 4.0, self.width() - 8.0, self.height() - 8.0))
+            if local_rect.isEmpty():
+                continue
+
+            # Subtle hairline ring around the exact target button (clean, zero clutter)
+            ring_col = QColor(accent)
+            ring_col.setAlpha(135)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(ring_col, 1.5))
+            painter.drawRoundedRect(local_rect.adjusted(-2.0, -2.0, 2.0, 2.0), 7.0, 7.0)
 
             # Measure callout card typography cleanly
             title_text = (step.title or f"Step {step.step_number}").strip()
