@@ -144,10 +144,11 @@ class GlideSessionController:
         self._auto_read_count: int = 0
         self._last_auto_read_title: str | None = None
         # Track active MCP tool calls + last activity so if user forcibly cancels the agent
-        # during a thinking gap (when no tool is in flight), the orb auto-closes cleanly!
+        # during a thinking gap (when no tool is in flight), the orb auto-closes cleanly
+        # without ever cutting off a 30-60s screenshot read or batch planning turn!
         self._active_mcp_calls: int = 0
         self._last_mcp_activity: float = 0.0
-        self._idle_close_seconds: float = 25.0
+        self._idle_close_seconds: float = 90.0
 
     def _touch_mcp_activity(self) -> None:
         self._last_mcp_activity = time.monotonic()
