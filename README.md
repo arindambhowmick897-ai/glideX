@@ -11,10 +11,9 @@
   - **CPU-only PCs:** Native UIA `CacheRequest` + `qwen2.5:0.5b` async background summary + on-demand compressed `capture_screen()` JPEG (`~425` tokens, only when UIA is sparse or a visual blocker occurs).
   - **GPU PCs (`>= 4–6 GB VRAM`):** Auto-detects NVIDIA GPU and enables fast local Tier-2 Ollama vision models (**`qwen2.5vl:3b`**, **`moondream`**, or **`gemma3:4b`**) via `analyze_screen_local()` and `locate_visual_element()` (~180–450 ms locally, **0 cloud vision tokens**).
 - **Interactive Software & Website Teach Mode:** Inspects live buttons/links on any desktop software or website and walks you through with clean **`‹ Prev` / `Next ›`** step cards (no messy highlight boxes over your apps).
-- **Complex Office & File Automation:**
-  - `create_excel_sheet`: Styled multi-sheet `.xlsx` workbooks with live Excel formulas (`=SUM`, `=AVERAGE`, etc.) and embedded charts.
-  - `create_word_document`: Formatted `.docx` documents with headings, bullets, and tables.
-  - `organize_files` + `undo_last_file_organization`: Collision-safe, reversible folder organizer (by type, date, or custom keyword rules; blocks `C:\Windows` / `Program Files`).
+- **Live On-Screen MS Office & File Automation:**
+  - Drives **Microsoft Excel & Microsoft Word visibly on screen** via real keyboard/mouse batches (`Win` → Excel/Word → live cell entry, formulas, `Alt+F1` charts, `Ctrl+S` save) while locking physical user input so accidental mouse bumps never disrupt execution (`Ctrl+Alt+Esc` always stops immediately).
+  - `organize_files` + `undo_last_file_organization`: Collision-safe, reversible folder organizer (5-step undo stack, blocks `C:\Windows` / `Program Files`).
 - **Zero-API Local Skill / Macro Replay Cache:** Saves verified multi-step workflows in `~/.glidex/skills.json` for instant `<350 ms` local replay with **0 cloud tokens**.
 
 ## Measured Token Savings & Speed (`benchmarks/measure_perf.py`, `tiktoken cl100k_base`)

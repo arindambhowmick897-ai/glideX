@@ -31,8 +31,6 @@ from glide_mcp.executor.actions import InputDriver, Win32InputDriver
 from glide_mcp.executor.batch import BatchExecutor
 from glide_mcp.executor.direct_agent import DirectOnScreenAgent
 from glide_mcp.executor.office_files import (
-    create_excel_sheet as _create_excel_sheet_impl,
-    create_word_document as _create_word_document_impl,
     organize_files as _organize_files_impl,
     undo_last_organization as _undo_last_organization_impl,
 )
@@ -835,10 +833,13 @@ mcp = FastMCP(
         "controls via `get_session_state()` (and `capture_screen()` only if visual layout is needed), "
         "then call `show_teach_overlay(steps=[...])` referencing the EXACT visible buttons, menus, "
         "and links on their screen so they can step through with Prev/Next.\n"
-        "7. OFFICE & FILE TASKS: For creating Excel spreadsheets (with formulas/charts), Word "
-        "documents (headings/bullets/tables), or organizing folders on the PC, use "
-        "`create_excel_sheet`, `create_word_document`, `organize_files`, and "
-        "`undo_last_file_organization` (and set `open_on_screen=True` when the user wants to view it)."
+        "7. LIVE ON-SCREEN MS OFFICE (EXCEL / WORD): NEVER create Excel sheets or Word documents "
+        "silently in the background with scripts or Python libraries. ALWAYS open Microsoft Excel "
+        "or Microsoft Word VISIBLY ON SCREEN via `run_action_batch` (`['win']` -> type 'Excel' or "
+        "'Word' -> `['enter']`), open a blank workbook/document, and type headers, cells, live "
+        "formulas (`=SUM(...)`), charts (`Alt+F1`), or document text directly inside the real app "
+        "using keyboard/mouse batches (`Tab`, `Enter`, `Ctrl+G` to jump to cells, `Ctrl+S` to save) "
+        "so the user watches everything happen live on screen!"
     ),
 )
 
@@ -966,57 +967,6 @@ def capture_screen(
         ]
     except Exception:
         return [res]
-
-
-@mcp.tool()
-def create_excel_sheet(
-    file_path: str,
-    sheets: list[dict[str, Any]],
-    open_on_screen: bool = True,
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """Create a styled multi-sheet Excel (.xlsx) workbook with live Excel formulas (=SUM, =AVERAGE,
-    etc.), auto-fitted columns, freeze panes, and optional embedded charts (bar/line/pie).
-    Auto-numbers collisions unless overwrite=True. Set open_on_screen=True to view immediately."""
-    _controller.ipc.broadcast({"type": "task_state", "running": True})
-    try:
-        res = _create_excel_sheet_impl(
-            file_path=file_path,
-            sheets=sheets,
-            open_on_screen=open_on_screen,
-            overwrite=overwrite,
-        )
-        if res.get("success"):
-            _controller.memory.record_step(f"Created Excel workbook: {res.get('file_path')}")
-        return res
-    finally:
-        _controller.ipc.broadcast({"type": "task_state", "running": False})
-
-
-@mcp.tool()
-def create_word_document(
-    file_path: str,
-    title: str = "",
-    sections: list[dict[str, Any]] | None = None,
-    open_on_screen: bool = True,
-    overwrite: bool = False,
-) -> dict[str, Any]:
-    """Create a cleanly formatted Word (.docx) document with title, headings (levels 1-3),
-    paragraphs, bullet lists, and formatted tables. Auto-numbers collisions unless overwrite=True."""
-    _controller.ipc.broadcast({"type": "task_state", "running": True})
-    try:
-        res = _create_word_document_impl(
-            file_path=file_path,
-            title=title,
-            sections=sections,
-            open_on_screen=open_on_screen,
-            overwrite=overwrite,
-        )
-        if res.get("success"):
-            _controller.memory.record_step(f"Created Word document: {res.get('file_path')}")
-        return res
-    finally:
-        _controller.ipc.broadcast({"type": "task_state", "running": False})
 
 
 @mcp.tool()
