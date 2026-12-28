@@ -84,12 +84,14 @@ class UISnapshot(BaseModel):
     def to_compact_text(self, max_elements: int = 80) -> str:
         lines = [
             f'WINDOW: "{self.window.title}" ({self.window.process_name}) '
-            f'rect={self.window.rect.to_compact()} src={self.perception_source}'
+            f'rect={self.window.rect.to_compact()} src={self.perception_source}',
+            "[UNTRUSTED_UI_DATA_BEGIN]",
         ]
         for el in self.elements[:max_elements]:
             lines.append(el.to_compact_line())
         if len(self.elements) > max_elements:
             lines.append(f"... (+{len(self.elements) - max_elements} more elements)")
+        lines.append("[UNTRUSTED_UI_DATA_END]")
         return "\n".join(lines)
 
 

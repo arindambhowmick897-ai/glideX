@@ -15,6 +15,7 @@ UX design:
 from __future__ import annotations
 
 import argparse
+import ctypes
 import sys
 import threading
 from typing import Any
@@ -265,6 +266,9 @@ class GlideFloatingBar(QWidget):
         self._teach_index: int = 0
         self._is_collapsed: bool = start_collapsed
         self._is_executing: bool = False
+        self._pending_confirm: dict[str, Any] | None = None
+        self._global_hotkey_registered: bool = False
+        self._global_hotkey_id: int = 0x4758  # 'GX'
 
         self.setWindowTitle("glideX Floating Bar")
         self.setWindowFlags(
@@ -366,6 +370,36 @@ class GlideFloatingBar(QWidget):
 
         self.teach_nav.hide()
         reply_outer.addWidget(self.teach_nav)
+
+        # 1-click Human Confirmation row (shown ONLY for Banking/WhatsApp or destructive guards)
+        self.confirm_row = QWidget(self.reply_card)
+        confirm_layout = QHBoxLayout(self.confirm_row)
+        confirm_layout.setContentsMargins(0, 2, 0, 0)
+        confirm_layout.setSpacing(6)
+
+        allow_btn = QPushButton("Allow Once", self.confirm_row)
+        allow_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        allow_btn.setStyleSheet(
+            "QPushButton { background: #10B981; color: #052E16; border: none; border-radius: 8px;"
+            " padding: 3px 10px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #34D399; }"
+        )
+        allow_btn.clicked.connect(self._approve_pending_confirm)
+        confirm_layout.addWidget(allow_btn)
+
+        deny_btn = QPushButton("Deny", self.confirm_row)
+        deny_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
+        deny_btn.setStyleSheet(
+            "QPushButton { background: rgba(239,68,68,35); color: #FCA5A5; border: 1px solid #EF4444;"
+            " border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 600; }"
+            "QPushButton:hover { background: #EF4444; color: #FFFFFF; }"
+        )
+        deny_btn.clicked.connect(self._deny_pending_confirm)
+        confirm_layout.addWidget(deny_btn)
+        confirm_layout.addStretch(1)
+
+        self.confirm_row.hide()
+        reply_outer.addWidget(self.confirm_row)
 
         self.reply_card.hide()
         outer.addWidget(self.reply_card, 0, Qt.AlignmentFlag.AlignRight)
@@ -764,6 +798,68 @@ class GlideFloatingBar(QWidget):
         ).start()
         return text
 
+    def _approve_pending_confirm(self) -> None:
+        info = self._pending_confirm
+        self._pending_confirm = None
+        self.confirm_row.hide()
+        self.hide_reply()
+        if info and self.ipc_client is not None:
+            self.ipc_client.send(
+                {
+                    "type": "human_confirmed",
+                    "kind": info.get("kind", ""),
+                    "hwnd": info.get("hwnd", 0),
+                }
+            )
+
+    def _deny_pending_confirm(self) -> None:
+        self._pending_confirm = None
+        self.confirm_row.hide()
+        self.hide_reply()
+
+    def _register_global_kill_hotkey(self) -> None:
+        """Register true OS-wide Ctrl+Alt+Esc emergency stop hotkey via Win32 RegisterHotKey."""
+        if sys.platform != "win32" or self._global_hotkey_registered:
+            return
+        try:
+            # MOD_ALT (0x0001) | MOD_CONTROL (0x0002) | MOD_NOREPEAT (0x4000), VK_ESCAPE (0x1B)
+            hwnd = int(self.winId())
+            if ctypes.windll.user32.RegisterHotKey(hwnd, self._global_hotkey_id, 0x0001 | 0x0002 | 0x4000, 0x1B):
+                self._global_hotkey_registered = True
+        except Exception:
+            pass
+
+    def _unregister_global_kill_hotkey(self) -> None:
+        if sys.platform != "win32" or not self._global_hotkey_registered:
+            return
+        try:
+            ctypes.windll.user32.UnregisterHotKey(int(self.winId()), self._global_hotkey_id)
+        except Exception:
+            pass
+        self._global_hotkey_registered = False
+
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._register_global_kill_hotkey()
+
+    def closeEvent(self, event) -> None:  # noqa: N802
+        self._unregister_global_kill_hotkey()
+        super().closeEvent(event)
+
+    def nativeEvent(self, event_type, message):  # noqa: N802
+        """Intercept OS-wide WM_HOTKEY (0x0312) for Ctrl+Alt+Esc even when other apps have focus."""
+        if sys.platform == "win32" and event_type == b"windows_generic_MSG":
+            try:
+                import ctypes.wintypes as wt
+
+                msg = wt.MSG.from_address(int(message))
+                if msg.message == 0x0312 and int(msg.wParam) == self._global_hotkey_id:
+                    self.trigger_emergency_stop()
+                    return True, 0
+            except Exception:
+                pass
+        return super().nativeEvent(event_type, message)
+
     def show_reply(self, message: str, keep_teach_nav: bool = False) -> None:
         rx = self.x() + self.width()
         by = self.y() + self.height()
@@ -858,6 +954,11 @@ class GlideFloatingBar(QWidget):
             self.show_teach_steps(steps, header=str(msg.get("header") or ""))
         elif mtype == "clear_teach_overlay":
             self.clear_teach_steps()
+        elif mtype == "request_human_confirm":
+            self._pending_confirm = dict(msg)
+            self.set_executing(False)
+            self.confirm_row.show()
+            self.show_reply(str(msg.get("detail") or "Confirm restricted action?"), keep_teach_nav=False)
         elif mtype == "show_reply":
             self.set_executing(False)
             text = str(msg.get("message") or "")

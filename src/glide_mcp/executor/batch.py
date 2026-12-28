@@ -14,6 +14,7 @@ from PIL import Image
 
 from glide_mcp.config import GlideConfig
 from glide_mcp.executor.actions import InputDriver, Win32InputDriver
+from glide_mcp.executor.input_lock import UserInputLocker
 from glide_mcp.models import (
     ActionStep,
     ActionType,
@@ -31,7 +32,7 @@ from glide_mcp.perception.hittest import (
     is_element_match,
     relocate_element_in_window,
 )
-from glide_mcp.perception.screen import capture_window_region, compute_frame_diff
+from glide_mcp.perception.screen import LiveScreenMonitor, capture_window_region, compute_frame_diff
 from glide_mcp.perception.uia import extract_uia_snapshot
 from glide_mcp.perception.windows import (
     get_cursor_position,
@@ -53,6 +54,8 @@ class BatchExecutor:
         foreground_fn: Callable[[], WindowInfo | None] | None = None,
         hittest_fn: Callable[[int, int], HitTestResult] | None = None,
         relocate_fn: Callable[[int, str, str | None], BoundingBox | None] | None = None,
+        screen_monitor: LiveScreenMonitor | None = None,
+        input_locker: UserInputLocker | None = None,
     ) -> None:
         self.policy = policy
         self.config = config or policy.config
@@ -69,6 +72,16 @@ class BatchExecutor:
         )
         self._hittest_fn = hittest_fn or (lambda x, y: hit_test_point(x, y, policy=self.policy))
         self._relocate_fn = relocate_fn or relocate_element_in_window
+        self._screen_monitor = screen_monitor
+        # Only lock real physical user input when using real Win32InputDriver & enabled in config
+        should_lock = (
+            self.config.lock_user_input_during_batch
+            and isinstance(self.driver, Win32InputDriver)
+        )
+        self._input_locker = input_locker or UserInputLocker(
+            enabled=should_lock,
+            on_emergency_revoke=self.policy.trigger_kill_switch,
+        )
 
     def _verify_and_relocate_click(
         self,
@@ -176,190 +189,210 @@ class BatchExecutor:
         element_map = {el.id: el for el in (current_snapshot.elements if current_snapshot else [])}
         aborted_reason: str | None = None
 
-        for idx, step in enumerate(steps):
-            t_step = time.perf_counter()
-            el, xy, resolve_err = self._resolve_target(step, element_map)
+        # Lock physical user mouse & keyboard for the duration of the batch so accidental
+        # bumps never hamper execution — while Ctrl+Alt+Esc always triggers instant revoke!
+        with self._input_locker.locked():
+            for idx, step in enumerate(steps):
+                t_step = time.perf_counter()
+                el, xy, resolve_err = self._resolve_target(step, element_map)
 
-            if resolve_err:
-                outcomes.append(
-                    StepOutcome(
-                        index=idx,
-                        action=step.action,
-                        status="failed",
-                        duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
-                        detail=resolve_err,
-                    )
-                )
-                if stop_on_failure:
-                    aborted_reason = f"Step {idx} failed: {resolve_err}"
-                    break
-                continue
-
-            # Live check of active window for Banking/WhatsApp before every step
-            live_win = self._foreground_fn()
-            cursor_xy = self._cursor_fn()
-            decision = self.policy.check_action_allowed(
-                step=step,
-                target_element=el,
-                resolved_xy=xy,
-                cursor_xy=cursor_xy,
-                active_window=live_win,
-            )
-            if not decision.allowed:
-                outcomes.append(
-                    StepOutcome(
-                        index=idx,
-                        action=step.action,
-                        status="blocked",
-                        duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
-                        detail=decision.reason,
-                    )
-                )
-                aborted_reason = f"Step {idx} blocked: {decision.reason}"
-                break
-
-            # Pre-click real-time occlusion & layout-shift verification (<5ms)
-            relocate_note = ""
-            if (
-                step.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK)
-                and xy is not None
-                and el is not None
-            ):
-                verified_xy, note = self._verify_and_relocate_click(
-                    el=el,
-                    xy=xy,
-                    expected_window=current_snapshot.window if current_snapshot else live_win,
-                )
-                if verified_xy is None:
+                if resolve_err:
                     outcomes.append(
                         StepOutcome(
                             index=idx,
                             action=step.action,
-                            status="aborted",
+                            status="failed",
                             duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
-                            detail=note,
+                            detail=resolve_err,
                         )
                     )
-                    aborted_reason = f"Step {idx} aborted: {note}"
+                    if stop_on_failure:
+                        aborted_reason = f"Step {idx} failed: {resolve_err}"
+                        break
+                    continue
+
+                live_win = self._foreground_fn()
+                cursor_xy = self._cursor_fn()
+                decision = self.policy.check_action_allowed(
+                    step=step,
+                    target_element=el,
+                    resolved_xy=xy,
+                    cursor_xy=cursor_xy,
+                    active_window=live_win,
+                )
+                if not decision.allowed:
+                    outcomes.append(
+                        StepOutcome(
+                            index=idx,
+                            action=step.action,
+                            status="blocked",
+                            duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
+                            detail=decision.reason,
+                        )
+                    )
+                    aborted_reason = f"Step {idx} blocked: {decision.reason}"
                     break
-                xy = verified_xy
-                relocate_note = note
 
-            before_img: Image.Image | None = None
-            before_hwnd = live_win.hwnd if live_win is not None else 0
-            capture_rect = live_win.rect if live_win is not None else get_virtual_screen_rect()
-            if step.checkpoint == CheckpointType.UI_CHANGED:
+                # Pre-click real-time occlusion & layout-shift verification (<5ms)
+                relocate_note = ""
+                if (
+                    step.action in (ActionType.CLICK, ActionType.DOUBLE_CLICK, ActionType.RIGHT_CLICK)
+                    and xy is not None
+                    and el is not None
+                ):
+                    verified_xy, note = self._verify_and_relocate_click(
+                        el=el,
+                        xy=xy,
+                        expected_window=current_snapshot.window if current_snapshot else live_win,
+                    )
+                    if verified_xy is None:
+                        outcomes.append(
+                            StepOutcome(
+                                index=idx,
+                                action=step.action,
+                                status="aborted",
+                                duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
+                                detail=note,
+                            )
+                        )
+                        aborted_reason = f"Step {idx} aborted: {note}"
+                        break
+                    xy = verified_xy
+                    relocate_note = note
+
+                before_img: Image.Image | None = None
+                before_hwnd = live_win.hwnd if live_win is not None else 0
+                capture_rect = live_win.rect if live_win is not None else get_virtual_screen_rect()
+                use_live_monitor = (
+                    step.checkpoint == CheckpointType.UI_CHANGED
+                    and self._screen_monitor is not None
+                    and self._screen_monitor.is_running
+                )
+                if step.checkpoint == CheckpointType.UI_CHANGED and not use_live_monitor:
+                    try:
+                        before_img, _ = self._capture_fn(capture_rect)
+                    except Exception:
+                        before_img = None
+
+                # Execute real-time visible OS mouse/keyboard action
                 try:
-                    before_img, _ = self._capture_fn(capture_rect)
-                except Exception:
-                    before_img = None
+                    if step.action == ActionType.MOVE and xy:
+                        self.driver.move(xy[0], xy[1])
+                    elif step.action == ActionType.CLICK and xy:
+                        self.driver.click(xy[0], xy[1])
+                    elif step.action == ActionType.DOUBLE_CLICK and xy:
+                        self.driver.double_click(xy[0], xy[1])
+                    elif step.action == ActionType.RIGHT_CLICK and xy:
+                        self.driver.right_click(xy[0], xy[1])
+                    elif step.action == ActionType.TYPE_TEXT:
+                        self.driver.type_text(step.text or "")
+                    elif step.action == ActionType.HOTKEY:
+                        self.driver.hotkey(step.keys or [])
+                    elif step.action == ActionType.SCROLL and xy:
+                        self.driver.scroll(xy[0], xy[1], step.scroll_delta or -3)
+                    elif step.action == ActionType.FOCUS:
+                        target_hwnd = step.target_hwnd or (live_win.hwnd if live_win else 0)
+                        if target_hwnd:
+                            self.driver.focus(target_hwnd)
+                    elif step.action == ActionType.WAIT:
+                        pass
+                except Exception as exc:
+                    outcomes.append(
+                        StepOutcome(
+                            index=idx,
+                            action=step.action,
+                            status="failed",
+                            duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
+                            detail=f"Execution error: {exc}",
+                        )
+                    )
+                    if stop_on_failure:
+                        aborted_reason = f"Step {idx} error: {exc}"
+                        break
+                    continue
 
-            # Execute real-time visible OS mouse/keyboard action
-            try:
-                if step.action == ActionType.MOVE and xy:
-                    self.driver.move(xy[0], xy[1])
-                elif step.action == ActionType.CLICK and xy:
-                    self.driver.click(xy[0], xy[1])
-                elif step.action == ActionType.DOUBLE_CLICK and xy:
-                    self.driver.double_click(xy[0], xy[1])
-                elif step.action == ActionType.RIGHT_CLICK and xy:
-                    self.driver.right_click(xy[0], xy[1])
-                elif step.action == ActionType.TYPE_TEXT:
-                    self.driver.type_text(step.text or "")
-                elif step.action == ActionType.HOTKEY:
-                    self.driver.hotkey(step.keys or [])
-                elif step.action == ActionType.SCROLL and xy:
-                    self.driver.scroll(xy[0], xy[1], step.scroll_delta or -3)
-                elif step.action == ActionType.FOCUS:
-                    target_hwnd = step.target_hwnd or (live_win.hwnd if live_win else 0)
-                    if target_hwnd:
-                        self.driver.focus(target_hwnd)
-                elif step.action == ActionType.WAIT:
-                    pass
-            except Exception as exc:
+                # Event-driven WINDOW_CHANGED wait: proceeds the millisecond the new window opens
+                if step.checkpoint == CheckpointType.WINDOW_CHANGED:
+                    max_wait_s = max(0.15, (step.wait_ms or 1200) / 1000.0)
+                    deadline = time.perf_counter() + max_wait_s
+                    while time.perf_counter() < deadline:
+                        if self.policy.is_killed:
+                            break
+                        now_win = self._foreground_fn()
+                        if now_win is not None and now_win.hwnd != before_hwnd:
+                            time.sleep(0.06)
+                            break
+                        time.sleep(0.015)
+                elif step.wait_ms > 0 and not use_live_monitor:
+                    time.sleep(step.wait_ms / 1000.0)
+
+                # Checkpoint verification
+                diff_score: float | None = None
+                checkpoint_ok = True
+                base_detail = step.description or f"{step.action.value} completed"
+                checkpoint_detail = f"{base_detail} ({relocate_note})" if relocate_note else base_detail
+
+                if step.checkpoint == CheckpointType.UI_CHANGED:
+                    if use_live_monitor and self._screen_monitor is not None:
+                        diff_score = self._screen_monitor.wait_for_visual_change(
+                            threshold=self.config.diff_threshold,
+                            timeout_ms=max(250.0, float(step.wait_ms or 500)),
+                        )
+                        if diff_score < self.config.diff_threshold:
+                            checkpoint_ok = False
+                            checkpoint_detail = (
+                                f"Checkpoint UI_CHANGED failed (live monitor): diff={diff_score:.4f} "
+                                f"< threshold={self.config.diff_threshold:.4f}"
+                            )
+                    elif before_img is not None:
+                        try:
+                            after_img, _ = self._capture_fn(capture_rect)
+                            diff_score, _ = compute_frame_diff(before_img, after_img)
+                            if diff_score < self.config.diff_threshold:
+                                checkpoint_ok = False
+                                checkpoint_detail = (
+                                    f"Checkpoint UI_CHANGED failed: diff={diff_score:.4f} "
+                                    f"< threshold={self.config.diff_threshold:.4f}"
+                                )
+                        except Exception as exc:
+                            checkpoint_ok = False
+                            checkpoint_detail = f"Checkpoint UI_CHANGED capture failed: {exc}"
+
+                elif step.checkpoint in (
+                    CheckpointType.ELEMENT_PRESENT,
+                    CheckpointType.TEXT_PRESENT,
+                ):
+                    refreshed_win = self._foreground_fn()
+                    if refreshed_win is not None:
+                        current_snapshot = self._snapshot_fn(refreshed_win)
+                        element_map = {e.id: e for e in current_snapshot.elements}
+                    needle = (step.checkpoint_value or "").strip().lower()
+                    found = any(
+                        needle in (e.name or "").lower()
+                        or needle in (e.value or "").lower()
+                        or needle == e.id.lower()
+                        for e in (current_snapshot.elements if current_snapshot else [])
+                    )
+                    if not found:
+                        checkpoint_ok = False
+                        checkpoint_detail = (
+                            f"Checkpoint {step.checkpoint.value} failed: '{step.checkpoint_value}' not found"
+                        )
+
                 outcomes.append(
                     StepOutcome(
                         index=idx,
                         action=step.action,
-                        status="failed",
+                        status="ok" if checkpoint_ok else "failed",
                         duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
-                        detail=f"Execution error: {exc}",
+                        detail=checkpoint_detail,
+                        diff_score=diff_score,
                     )
                 )
-                if stop_on_failure:
-                    aborted_reason = f"Step {idx} error: {exc}"
+
+                if not checkpoint_ok and stop_on_failure:
+                    aborted_reason = checkpoint_detail
                     break
-                continue
-
-            # Event-driven WINDOW_CHANGED wait: proceeds the millisecond the new window opens
-            # instead of burning fixed 1,100ms sleeps!
-            if step.checkpoint == CheckpointType.WINDOW_CHANGED:
-                max_wait_s = max(0.15, (step.wait_ms or 1200) / 1000.0)
-                deadline = time.perf_counter() + max_wait_s
-                while time.perf_counter() < deadline:
-                    now_win = self._foreground_fn()
-                    if now_win is not None and now_win.hwnd != before_hwnd:
-                        time.sleep(0.06)  # Brief settle for input focus
-                        break
-                    time.sleep(0.015)
-            elif step.wait_ms > 0:
-                time.sleep(step.wait_ms / 1000.0)
-
-            # Checkpoint verification
-            diff_score: float | None = None
-            checkpoint_ok = True
-            base_detail = step.description or f"{step.action.value} completed"
-            checkpoint_detail = f"{base_detail} ({relocate_note})" if relocate_note else base_detail
-
-            if step.checkpoint == CheckpointType.UI_CHANGED and before_img is not None:
-                try:
-                    after_img, _ = self._capture_fn(capture_rect)
-                    diff_score, _ = compute_frame_diff(before_img, after_img)
-                    if diff_score < self.config.diff_threshold:
-                        checkpoint_ok = False
-                        checkpoint_detail = (
-                            f"Checkpoint UI_CHANGED failed: diff={diff_score:.4f} "
-                            f"< threshold={self.config.diff_threshold:.4f}"
-                        )
-                except Exception as exc:
-                    checkpoint_ok = False
-                    checkpoint_detail = f"Checkpoint UI_CHANGED capture failed: {exc}"
-
-            elif step.checkpoint in (
-                CheckpointType.ELEMENT_PRESENT,
-                CheckpointType.TEXT_PRESENT,
-            ):
-                refreshed_win = self._foreground_fn()
-                if refreshed_win is not None:
-                    current_snapshot = self._snapshot_fn(refreshed_win)
-                    element_map = {e.id: e for e in current_snapshot.elements}
-                needle = (step.checkpoint_value or "").strip().lower()
-                found = any(
-                    needle in (e.name or "").lower()
-                    or needle in (e.value or "").lower()
-                    or needle == e.id.lower()
-                    for e in (current_snapshot.elements if current_snapshot else [])
-                )
-                if not found:
-                    checkpoint_ok = False
-                    checkpoint_detail = (
-                        f"Checkpoint {step.checkpoint.value} failed: '{step.checkpoint_value}' not found"
-                    )
-
-            outcomes.append(
-                StepOutcome(
-                    index=idx,
-                    action=step.action,
-                    status="ok" if checkpoint_ok else "failed",
-                    duration_ms=round((time.perf_counter() - t_step) * 1000.0, 2),
-                    detail=checkpoint_detail,
-                    diff_score=diff_score,
-                )
-            )
-
-            if not checkpoint_ok and stop_on_failure:
-                aborted_reason = checkpoint_detail
-                break
 
         # Refresh post-batch snapshot from whichever window is now active on screen
         post_snapshot = current_snapshot

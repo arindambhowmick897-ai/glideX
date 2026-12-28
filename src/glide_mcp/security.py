@@ -26,15 +26,25 @@ _SECRET_ASSIGNMENT_RE = re.compile(
 _KNOWN_KEY_PREFIX_RE = re.compile(
     r"\b(?:sk-[A-Za-z0-9_-]{16,}|ghp_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{20,}|AQ\.[A-Za-z0-9._-]{10,})\b"
 )
+_ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff]")
+_PROMPT_INJECTION_RE = re.compile(
+    r"(?i)(?:ignore\s+(?:all\s+)?(?:previous|prior|above)\s+instructions?"
+    r"|system\s+prompt\s*:"
+    r"|call\s+(?:approve_window|run_action_batch|organize_files)"
+    r"|allow_restricted\s*=\s*true"
+    r"|allow_destructive\s*=\s*true)"
+)
 
 
 def redact_secrets(text: str | None) -> str | None:
-    """Redact obvious inline API keys/passwords from UI text fields."""
+    """Redact obvious inline API keys/passwords and neutralize prompt-injection strings in UI text."""
     if not text:
         return text
-    redacted = _SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", text)
-    redacted = _KNOWN_KEY_PREFIX_RE.sub("[REDACTED_KEY]", redacted)
-    return redacted
+    cleaned = _ZERO_WIDTH_RE.sub("", text)
+    cleaned = _SECRET_ASSIGNMENT_RE.sub(r"\1\2[REDACTED]", cleaned)
+    cleaned = _KNOWN_KEY_PREFIX_RE.sub("[REDACTED_KEY]", cleaned)
+    cleaned = _PROMPT_INJECTION_RE.sub("[FILTERED_UNTRUSTED_TEXT]", cleaned)
+    return cleaned
 
 
 # Restricted processes: WhatsApp & OS credential/security prompts require asking user
@@ -124,7 +134,10 @@ class SecurityPolicyEngine:
         self._focused_window: WindowInfo | None = None
         self._kill_switch_triggered: bool = False
         self._kill_reason: str | None = None
-        self._confirmed_restricted_hwnds: set[int] = set()
+        # Only populated by real human confirmation (orb click / explicit human grant),
+        # never blindly by an LLM tool argument alone!
+        self._human_confirmed_hwnds: set[int] = set()
+        self._human_confirmed_destructive_once: bool = False
 
     @property
     def mode(self) -> SessionMode:
@@ -152,7 +165,8 @@ class SecurityPolicyEngine:
             self._kill_switch_triggered = True
             self._kill_reason = reason
             self._focused_window = None
-            self._confirmed_restricted_hwnds.clear()
+            self._human_confirmed_hwnds.clear()
+            self._human_confirmed_destructive_once = False
             self._mode = SessionMode.TEACH
 
     def set_mode(self, mode: SessionMode) -> None:
@@ -160,18 +174,30 @@ class SecurityPolicyEngine:
             self._mode = mode
 
     def confirm_restricted_window(self, hwnd: int) -> None:
-        """Record explicit user confirmation to interact with a Banking/WhatsApp window."""
+        """Record explicit HUMAN confirmation (from Floating Orb UI) for a Banking/WhatsApp window."""
         with self._lock:
-            self._confirmed_restricted_hwnds.add(hwnd)
+            self._human_confirmed_hwnds.add(hwnd)
+
+    def confirm_destructive_once(self) -> None:
+        """Record a one-shot HUMAN confirmation (from Floating Orb UI) for a destructive action."""
+        with self._lock:
+            self._human_confirmed_destructive_once = True
+
+    def _consume_human_destructive_approval(self) -> bool:
+        with self._lock:
+            if self._human_confirmed_destructive_once:
+                self._human_confirmed_destructive_once = False
+                return True
+            return False
 
     def check_window_sensitivity(self, window: WindowInfo | None) -> PolicyDecision:
-        """Allow everything on desktop EXCEPT Banking/Payments and WhatsApp (ask user first)."""
+        """Allow everything on desktop EXCEPT Banking/Payments and WhatsApp (human confirm first)."""
         if window is None:
             return PolicyDecision(True, "ok")
 
         with self._lock:
-            if window.hwnd in self._confirmed_restricted_hwnds:
-                return PolicyDecision(True, "User explicitly confirmed restricted window")
+            if window.hwnd in self._human_confirmed_hwnds:
+                return PolicyDecision(True, "Human explicitly confirmed restricted window")
 
         proc = (window.process_name or "").strip().lower()
         title_lower = (window.title or "").strip().lower()
@@ -195,9 +221,15 @@ class SecurityPolicyEngine:
 
         return PolicyDecision(True, "ok")
 
-    def approve_window(self, window: WindowInfo, allow_restricted: bool = False) -> PolicyDecision:
-        """Set active target window (no longer required for general desktop access)."""
-        if allow_restricted:
+    def approve_window(
+        self,
+        window: WindowInfo,
+        allow_restricted: bool = False,
+        human_verified: bool = False,
+    ) -> PolicyDecision:
+        """Set active target window. Restricted Banking/WhatsApp windows require human_verified=True
+        (from clicking Allow on the Floating Orb) so prompt-injected LLMs cannot self-approve."""
+        if allow_restricted and (human_verified or not self.config.require_human_confirm_for_restricted):
             self.confirm_restricted_window(window.hwnd)
         decision = self.check_window_sensitivity(window)
         if not decision.allowed:
@@ -219,7 +251,8 @@ class SecurityPolicyEngine:
     def revoke_window(self) -> None:
         with self._lock:
             self._focused_window = None
-            self._confirmed_restricted_hwnds.clear()
+            self._human_confirmed_hwnds.clear()
+            self._human_confirmed_destructive_once = False
 
     def check_perception_allowed(
         self,
@@ -264,36 +297,46 @@ class SecurityPolicyEngine:
                     "Blocked in TEACH mode: Teach mode is read-only. Switch to ACT mode to move mouse/type.",
                 )
 
-        # Check whether the active on-screen window is Banking or WhatsApp
+        # Check whether the active on-screen window is Banking or WhatsApp (LLM allow_destructive
+        # alone CANNOT bypass restricted Banking/WhatsApp — requires human orb confirmation!)
         win_to_check = active_window or self._focused_window
-        if not step.allow_destructive:
-            sens = self.check_window_sensitivity(win_to_check)
-            if not sens.allowed:
-                return sens
+        sens = self.check_window_sensitivity(win_to_check)
+        if not sens.allowed:
+            return sens
 
-        # Guard destructive OS hotkeys unless confirmed
+        # Guard destructive OS hotkeys unless human confirmed (or config disables human gate)
         if step.action == ActionType.HOTKEY and step.keys:
             normalized = frozenset(k.strip().lower() for k in step.keys if k.strip())
-            if normalized in DESTRUCTIVE_HOTKEYS and not step.allow_destructive:
-                return PolicyDecision(
-                    False,
-                    f"Blocked destructive hotkey {'+'.join(step.keys)} — ask user first.",
-                    ask_user_first=True,
+            if normalized in DESTRUCTIVE_HOTKEYS:
+                can_bypass = (
+                    (step.allow_destructive and not self.config.require_human_confirm_for_restricted)
+                    or self._consume_human_destructive_approval()
                 )
+                if not can_bypass:
+                    return PolicyDecision(
+                        False,
+                        f"Blocked destructive hotkey {'+'.join(step.keys)} — requires human confirmation on orb.",
+                        ask_user_first=True,
+                    )
 
-        # Guard payment / permanent-delete buttons unless confirmed
+        # Guard payment / permanent-delete buttons unless human confirmed
         if target_element is not None and step.action in (
             ActionType.CLICK,
             ActionType.DOUBLE_CLICK,
         ):
             label = (target_element.name or "").strip().lower()
             for kw in DESTRUCTIVE_LABEL_KEYWORDS:
-                if kw in label and not step.allow_destructive:
-                    return PolicyDecision(
-                        False,
-                        f"Blocked payment/destructive button '{target_element.name}' "
-                        f"(matched '{kw}') — ask user first.",
-                        ask_user_first=True,
+                if kw in label:
+                    can_bypass = (
+                        (step.allow_destructive and not self.config.require_human_confirm_for_restricted)
+                        or self._consume_human_destructive_approval()
                     )
+                    if not can_bypass:
+                        return PolicyDecision(
+                            False,
+                            f"Blocked payment/destructive button '{target_element.name}' "
+                            f"(matched '{kw}') — requires human confirmation on orb.",
+                            ask_user_first=True,
+                        )
 
         return PolicyDecision(True, "ok")

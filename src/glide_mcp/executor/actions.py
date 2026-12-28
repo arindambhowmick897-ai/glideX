@@ -36,7 +36,8 @@ VK_MAP: dict[str, int] = {
     "left": 0x25,
     "right": 0x27,
     **{f"f{i}": 0x6F + i for i in range(1, 13)},
-    **{chr(c): c for c in range(ord("a"), ord("z") + 1)},
+    # Win32 letter virtual-key codes are ALWAYS uppercase ASCII (0x41-0x5A), NOT lowercase!
+    **{chr(c): ord(chr(c).upper()) for c in range(ord("a"), ord("z") + 1)},
     **{str(d): 0x30 + d for d in range(10)},
 }
 

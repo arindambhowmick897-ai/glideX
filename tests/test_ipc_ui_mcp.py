@@ -140,9 +140,16 @@ def test_27_ipc_bidirectional_prompt_queue_and_broadcast() -> None:
     )
     try:
         assert client.connect() is True
+        # Start a waiting thread first so IPC enqueues the prompt for the waiting agent
+        got: dict[str, str | None] = {"prompt": None}
+        import threading
+
+        t = threading.Thread(target=lambda: got.__setitem__("prompt", srv.wait_for_prompt(timeout=2.0)))
+        t.start()
+        time.sleep(0.05)
         assert client.send({"type": "user_prompt", "text": "Open Chrome and search weather"}) is True
-        prompt = srv.wait_for_prompt(timeout=2.0)
-        assert prompt == "Open Chrome and search weather"
+        t.join(timeout=2.0)
+        assert got["prompt"] == "Open Chrome and search weather"
 
         sent_cnt = srv.broadcast({"type": "show_reply", "message": "Opening Chrome on screen..."})
         assert sent_cnt == 1
@@ -229,8 +236,17 @@ def test_30_mcp_controller_teach_mode_and_bar_prompt_flow() -> None:
         bar_client = LocalIPCClient("127.0.0.1", ctrl.ipc.port, ctrl.ipc.token, on_message=bar_msgs.append)
         assert bar_client.connect() is True
 
+        import threading
+
+        waited_box: dict = {}
+        wt = threading.Thread(
+            target=lambda: waited_box.__setitem__("res", ctrl.wait_for_bar_prompt(timeout_seconds=2.0))
+        )
+        wt.start()
+        time.sleep(0.05)
         bar_client.send({"type": "user_prompt", "text": "How do I export as SVG?"})
-        waited = ctrl.wait_for_bar_prompt(timeout_seconds=2.0)
+        wt.join(timeout=2.0)
+        waited = waited_box["res"]
         assert waited["received"] is True
         assert waited["state"]["allowed"] is True
 
@@ -606,11 +622,20 @@ def test_62_persistent_wait_stays_connected_until_explicit_disconnect() -> None:
         assert idle["disconnected"] is False
         assert idle["session_active"] is True
 
-        # User types "disconnect" in the orb -> cleanly disconnects & ends session!
+        # User types "disconnect" in the orb while agent is waiting -> cleanly disconnects!
         bar_client = LocalIPCClient("127.0.0.1", ctrl.ipc.port, ctrl.ipc.token)
         assert bar_client.connect() is True
+        import threading
+
+        disc_box: dict = {}
+        dt = threading.Thread(
+            target=lambda: disc_box.__setitem__("res", ctrl.wait_for_bar_prompt(timeout_seconds=2.0))
+        )
+        dt.start()
+        time.sleep(0.05)
         bar_client.send({"type": "user_prompt", "text": "disconnect"})
-        disc = ctrl.wait_for_bar_prompt(timeout_seconds=2.0)
+        dt.join(timeout=2.0)
+        disc = disc_box["res"]
         assert disc["disconnected"] is True
         assert ctrl.is_active is False
         bar_client.close()

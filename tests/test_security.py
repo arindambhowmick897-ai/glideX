@@ -62,9 +62,12 @@ def test_03_block_banking_and_payment_windows_until_user_confirms() -> None:
         assert dec.allowed is False, f"Banking/payment title '{bad_title}' must ask user first"
         assert dec.ask_user_first is True
 
-    # Once user explicitly consents, access is unlocked for that hwnd
+    # LLM alone cannot bypass Banking via allow_restricted=True (prompt-injection defense)
     bank_win = _make_window(hwnd=3009, title="HDFC Bank NetBanking - Chrome", process_name="chrome.exe")
-    assert policy.approve_window(bank_win, allow_restricted=True).allowed is True
+    assert policy.approve_window(bank_win, allow_restricted=True, human_verified=False).allowed is False
+
+    # Once the HUMAN explicitly clicks Allow on the orb (human_verified=True), access unlocks!
+    assert policy.approve_window(bank_win, allow_restricted=True, human_verified=True).allowed is True
     assert policy.check_perception_allowed(target_window=bank_win).allowed is True
 
 
@@ -155,8 +158,16 @@ def test_09_destructive_hotkeys_and_payment_buttons_ask_confirmation() -> None:
             ActionStep(action=ActionType.HOTKEY, keys=keys), active_window=win
         )
         assert blocked.allowed is False
-        confirmed = policy.check_action_allowed(
+        # LLM alone cannot bypass destructive guard without human orb confirmation
+        still_blocked = policy.check_action_allowed(
             ActionStep(action=ActionType.HOTKEY, keys=keys, allow_destructive=True),
+            active_window=win,
+        )
+        assert still_blocked.allowed is False
+        # Human clicks Allow Once on orb -> permitted once!
+        policy.confirm_destructive_once()
+        confirmed = policy.check_action_allowed(
+            ActionStep(action=ActionType.HOTKEY, keys=keys),
             active_window=win,
         )
         assert confirmed.allowed is True

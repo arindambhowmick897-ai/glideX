@@ -17,6 +17,19 @@ if IS_WINDOWS:
     _kernel32 = ctypes.windll.kernel32
     _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
     _WNDENUMPROC = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    # Enable Per-Monitor V2 DPI Awareness so GetWindowRect, UIA, mss, and SendInput
+    # all share exact physical pixel coordinates on 125%/150% scaled Windows laptops.
+    try:
+        _user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4))
+    except Exception:
+        try:
+            ctypes.windll.shcore.SetProcessDpiAwareness(2)
+        except Exception:
+            try:
+                _user32.SetProcessDPIAware()
+            except Exception:
+                pass
 else:
     _user32 = None
     _kernel32 = None

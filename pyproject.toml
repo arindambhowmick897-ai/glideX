@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "glideX"
-version = "0.1.0"
+version = "0.1.1"
 description = "glideX — Zero-API, CPU-first (and GPU-accelerated) Windows computer-use, Office productivity & interactive Teach Mode MCP server."
 readme = "README.md"
 license = { text = "MIT" }

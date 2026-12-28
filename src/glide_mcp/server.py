@@ -102,6 +102,7 @@ class GlideSessionController:
         self._ollama_bootstrap_fn = ollama_bootstrap_fn or ensure_ollama_ready
         self._custom_llm_injected = llm_backend is not None
 
+        self.screen_monitor = LiveScreenMonitor(fps=8.0)
         self.executor = BatchExecutor(
             policy=self.policy,
             config=self.config,
@@ -109,6 +110,7 @@ class GlideSessionController:
             snapshot_fn=self._capture_snapshot_internal,
             foreground_fn=self._resolve_active_window,
             hittest_fn=hittest_fn,
+            screen_monitor=self.screen_monitor,
         )
         self.skill_cache = skill_cache or LocalSkillCache()
         self.direct_agent = DirectOnScreenAgent(
@@ -118,7 +120,6 @@ class GlideSessionController:
             snapshot_getter=self._safe_current_snapshot,
             skill_cache=self.skill_cache,
         )
-        self.screen_monitor = LiveScreenMonitor(fps=8.0)
         self.vision_analyzer = vision_analyzer or LocalVisionAnalyzer(self.config)
         self.ipc = LocalIPCServer(
             host=self.config.ipc_host,
@@ -249,9 +250,8 @@ class GlideSessionController:
             text = str(msg.get("text") or "").strip()
             if text:
                 self.memory.set_prompt(text)
-                # If no remote MCP agent is actively waiting on wait_for_bar_prompt(),
-                # execute immediately on screen via DirectOnScreenAgent so the chat box ALWAYS responds!
-                if not self.ipc.has_waiting_agent and self._session_active:
+                # Only run DirectOnScreenAgent when IPC did NOT enqueue for a waiting MCP agent
+                if not msg.get("_enqueued_for_agent") and self._session_active:
                     import threading
 
                     threading.Thread(
@@ -259,6 +259,16 @@ class GlideSessionController:
                         args=(text,),
                         daemon=True,
                     ).start()
+        elif mtype == "human_confirmed":
+            kind = str(msg.get("kind") or "")
+            if kind == "restricted_window":
+                hwnd = int(msg.get("hwnd") or 0)
+                if hwnd:
+                    self.policy.confirm_restricted_window(hwnd)
+                    self.memory.record_step(f"Human approved restricted window hwnd={hwnd} on orb")
+            elif kind == "destructive":
+                self.policy.confirm_destructive_once()
+                self.memory.record_step("Human approved one-shot destructive action on orb")
         elif mtype == "window_approved":
             hwnd = int(msg.get("hwnd") or 0)
             win = self._window_lookup_fn(hwnd)
@@ -444,12 +454,24 @@ class GlideSessionController:
         }
 
     def approve_window(self, hwnd: int, allow_restricted: bool = False) -> dict[str, Any]:
-        """Optionally focus a specific window (or confirm a restricted Banking/WhatsApp window after user consent)."""
+        """Focus a specific window. For Banking/WhatsApp, sends a 1-click confirmation card to
+        the Floating Orb so only the human can unlock it (blocks prompt-injection bypass)."""
         win = self._window_lookup_fn(hwnd)
         if win is None:
             return {"allowed": False, "reason": f"Window hwnd={hwnd} not found."}
-        decision = self.policy.approve_window(win, allow_restricted=allow_restricted)
+        decision = self.policy.approve_window(
+            win, allow_restricted=allow_restricted, human_verified=False
+        )
         if not decision.allowed:
+            if decision.ask_user_first:
+                self.ipc.broadcast(
+                    {
+                        "type": "request_human_confirm",
+                        "kind": "restricted_window",
+                        "hwnd": win.hwnd,
+                        "detail": f"Allow glideX on '{win.title}' ({win.process_name})?",
+                    }
+                )
             return {
                 "allowed": False,
                 "ask_user_first": decision.ask_user_first,
@@ -951,16 +973,21 @@ def create_excel_sheet(
     file_path: str,
     sheets: list[dict[str, Any]],
     open_on_screen: bool = True,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Create a styled multi-sheet Excel (.xlsx) workbook with live Excel formulas (=SUM, =AVERAGE,
     etc.), auto-fitted columns, freeze panes, and optional embedded charts (bar/line/pie).
-    Set open_on_screen=True to display the finished sheet visibly right away."""
+    Auto-numbers collisions unless overwrite=True. Set open_on_screen=True to view immediately."""
     _controller.ipc.broadcast({"type": "task_state", "running": True})
     try:
         res = _create_excel_sheet_impl(
-            file_path=file_path, sheets=sheets, open_on_screen=open_on_screen
+            file_path=file_path,
+            sheets=sheets,
+            open_on_screen=open_on_screen,
+            overwrite=overwrite,
         )
-        _controller.memory.record_step(f"Created Excel workbook: {res.get('file_path')}")
+        if res.get("success"):
+            _controller.memory.record_step(f"Created Excel workbook: {res.get('file_path')}")
         return res
     finally:
         _controller.ipc.broadcast({"type": "task_state", "running": False})
@@ -972,15 +999,21 @@ def create_word_document(
     title: str = "",
     sections: list[dict[str, Any]] | None = None,
     open_on_screen: bool = True,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Create a cleanly formatted Word (.docx) document with title, headings (levels 1-3),
-    paragraphs, bullet lists, and formatted tables. Set open_on_screen=True to open it visibly."""
+    paragraphs, bullet lists, and formatted tables. Auto-numbers collisions unless overwrite=True."""
     _controller.ipc.broadcast({"type": "task_state", "running": True})
     try:
         res = _create_word_document_impl(
-            file_path=file_path, title=title, sections=sections, open_on_screen=open_on_screen
+            file_path=file_path,
+            title=title,
+            sections=sections,
+            open_on_screen=open_on_screen,
+            overwrite=overwrite,
         )
-        _controller.memory.record_step(f"Created Word document: {res.get('file_path')}")
+        if res.get("success"):
+            _controller.memory.record_step(f"Created Word document: {res.get('file_path')}")
         return res
     finally:
         _controller.ipc.broadcast({"type": "task_state", "running": False})

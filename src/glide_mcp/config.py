@@ -73,6 +73,12 @@ class GlideConfig:
     enable_corner_failsafe: bool = field(
         default_factory=lambda: os.getenv("GLIDE_CORNER_FAILSAFE", "true").lower() == "true"
     )
+    lock_user_input_during_batch: bool = field(
+        default_factory=lambda: os.getenv("GLIDE_LOCK_USER_INPUT", "true").lower() == "true"
+    )
+    require_human_confirm_for_restricted: bool = field(
+        default_factory=lambda: os.getenv("GLIDE_HUMAN_CONFIRM_RESTRICTED", "true").lower() == "true"
+    )
     corner_failsafe_px: int = 8
 
     # Floating bar IPC

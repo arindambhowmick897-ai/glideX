@@ -59,14 +59,12 @@ def create_excel_sheet(
     file_path: str,
     sheets: list[dict[str, Any]],
     open_on_screen: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Create a styled multi-sheet Excel (.xlsx) workbook with formulas and optional charts.
 
-    Each sheet dict supports:
-      - name: str (sheet tab name)
-      - headers: list[str] (optional bold styled header row)
-      - rows: list[list[Any]] (data rows; strings starting with '=' become live Excel formulas)
-      - chart: optional dict {type: 'bar'|'line'|'pie', title: str, data_col: int, label_col: int}
+    Protected system directories are blocked, and existing files are never silently
+    overwritten unless `overwrite=True` (auto-numbers collisions cleanly by default).
     """
     from openpyxl import Workbook
     from openpyxl.chart import BarChart, LineChart, PieChart, Reference
@@ -76,7 +74,14 @@ def create_excel_sheet(
     out_path = Path(file_path).expanduser().resolve()
     if out_path.suffix.lower() != ".xlsx":
         out_path = out_path.with_suffix(".xlsx")
+    if _is_protected_directory(out_path.parent):
+        return {
+            "success": False,
+            "reason": f"Blocked: cannot write Excel file into protected system directory '{out_path.parent}'.",
+        }
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite and out_path.exists():
+        out_path = _collision_safe_target(out_path.parent, out_path.name)
 
     wb = Workbook()
     # Remove default blank sheet once we populate real sheets
@@ -170,22 +175,26 @@ def create_word_document(
     title: str = "",
     sections: list[dict[str, Any]] | None = None,
     open_on_screen: bool = False,
+    overwrite: bool = False,
 ) -> dict[str, Any]:
     """Create a cleanly formatted Word (.docx) document.
 
-    Each section dict supports:
-      - heading: str (optional section heading)
-      - level: int (1-3, default 1)
-      - paragraphs: list[str]
-      - bullets: list[str]
-      - table: optional dict {headers: list[str], rows: list[list[Any]]}
+    Protected system directories are blocked, and existing files are auto-numbered
+    unless `overwrite=True`.
     """
     from docx import Document
 
     out_path = Path(file_path).expanduser().resolve()
     if out_path.suffix.lower() != ".docx":
         out_path = out_path.with_suffix(".docx")
+    if _is_protected_directory(out_path.parent):
+        return {
+            "success": False,
+            "reason": f"Blocked: cannot write Word document into protected system directory '{out_path.parent}'.",
+        }
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    if not overwrite and out_path.exists():
+        out_path = _collision_safe_target(out_path.parent, out_path.name)
 
     doc = Document()
     if title:
@@ -323,7 +332,7 @@ def organize_files(
     category_counts: dict[str, int] = {}
 
     for entry in sorted(target.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_file():
+        if entry.is_symlink() or not entry.is_file():
             continue
         if entry.name.startswith(".") or entry.name.lower() in ("desktop.ini", "thumbs.db"):
             continue
@@ -357,17 +366,26 @@ def organize_files(
     manifest = undo_manifest_path or _UNDO_MANIFEST_PATH
     if executed_moves:
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        manifest.write_text(
-            json.dumps(
-                {
-                    "folder": str(target),
-                    "timestamp": datetime.datetime.now().isoformat(),
-                    "moves": executed_moves,
-                },
-                indent=2,
-            ),
-            encoding="utf-8",
+        history: list[dict[str, Any]] = []
+        if manifest.is_file():
+            try:
+                existing = json.loads(manifest.read_text(encoding="utf-8"))
+                if isinstance(existing, dict) and isinstance(existing.get("history"), list):
+                    history = existing["history"]
+                elif isinstance(existing, dict) and isinstance(existing.get("moves"), list):
+                    history = [existing]
+            except Exception:
+                history = []
+        history.append(
+            {
+                "folder": str(target),
+                "timestamp": datetime.datetime.now().isoformat(),
+                "moves": executed_moves,
+            }
         )
+        # Keep the last 5 file organization runs in the undo stack
+        history = history[-5:]
+        manifest.write_text(json.dumps({"history": history}, indent=2), encoding="utf-8")
 
     return {
         "success": True,
@@ -380,12 +398,23 @@ def organize_files(
 
 
 def undo_last_organization(undo_manifest_path: Path | None = None) -> dict[str, Any]:
-    """Revert the most recent `organize_files` operation back to original file paths."""
+    """Revert the most recent `organize_files` operation (supports a 5-run undo stack)."""
     manifest = undo_manifest_path or _UNDO_MANIFEST_PATH
     if not manifest.is_file():
         return {"success": False, "reason": "No previous file organization found to undo."}
 
-    data = json.loads(manifest.read_text(encoding="utf-8"))
+    raw = json.loads(manifest.read_text(encoding="utf-8"))
+    if isinstance(raw, dict) and isinstance(raw.get("history"), list):
+        history = raw["history"]
+    elif isinstance(raw, dict) and isinstance(raw.get("moves"), list):
+        history = [raw]
+    else:
+        history = []
+
+    if not history:
+        return {"success": False, "reason": "No previous file organization found to undo."}
+
+    data = history.pop()
     moves = data.get("moves") or []
     restored = 0
     touched_dirs: set[Path] = set()
@@ -400,7 +429,6 @@ def undo_last_organization(undo_manifest_path: Path | None = None) -> dict[str, 
             shutil.move(str(dst), str(safe_restore))
             restored += 1
 
-    # Remove empty category subfolders created by the organization
     for d in touched_dirs:
         try:
             if d.is_dir() and not any(d.iterdir()):
@@ -408,13 +436,17 @@ def undo_last_organization(undo_manifest_path: Path | None = None) -> dict[str, 
         except Exception:
             pass
 
-    try:
-        manifest.unlink()
-    except Exception:
-        pass
+    if history:
+        manifest.write_text(json.dumps({"history": history}, indent=2), encoding="utf-8")
+    else:
+        try:
+            manifest.unlink()
+        except Exception:
+            pass
 
     return {
         "success": True,
         "files_restored": restored,
         "folder": data.get("folder", ""),
+        "remaining_undos": len(history),
     }
