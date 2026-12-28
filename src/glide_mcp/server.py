@@ -1002,10 +1002,11 @@ mcp = FastMCP(
         "OR in the orb, ALWAYS call `end_session()` immediately so the floating orb closes and "
         "disappears cleanly from the screen.\n"
         "- After finishing each user task (or right after `start_session` if no task was given yet), "
-        "call `wait_for_bar_prompt(timeout_seconds=120)` so commands typed into the bottom-right "
+        "call `wait_for_bar_prompt(timeout_seconds=45)` so commands typed into the bottom-right "
         "circular orb go directly to YOU (the frontier AI agent) instead of a tiny local fallback.\n"
         "- If `wait_for_bar_prompt` returns `disconnected: false, received: false` (timeout), call "
-        "`wait_for_bar_prompt` again to remain connected. Stop ONLY when `disconnected: true`.\n\n"
+        "`wait_for_bar_prompt(timeout_seconds=45)` again to remain connected (45s stays safely under "
+        "every MCP client's 60s tool timeout). Stop ONLY when `disconnected: true`.\n\n"
         "REAL-TIME ON-SCREEN CONTROL RULES (CRITICAL):\n"
         "1. NO BACKGROUND SHELL COMMANDS: Once glideX is active, perform ALL actions VISIBLY "
         "ON SCREEN using real mouse & keyboard via `run_action_batch`. To open any app, press "
@@ -1096,8 +1097,9 @@ def get_session_state(
 
 
 @mcp.tool()
-async def wait_for_bar_prompt(timeout_seconds: float = 120.0) -> dict[str, Any]:
-    """Stay connected and listen for the next command typed in the glideX circular orb (up to 300s).
+async def wait_for_bar_prompt(timeout_seconds: float = 45.0) -> dict[str, Any]:
+    """Stay connected and listen for the next command typed in the glideX circular orb (default 45s,
+    safe for all MCP clients including Claude Desktop, Cursor, Windsurf, VS Code, and Antigravity).
     If `disconnected` is False and `received` is False, call again to stay connected until the user
     explicitly says disconnect / stop glideX or closes the orb. Automatically closes the orb if
     the user forcibly stops agent execution."""
@@ -1138,6 +1140,7 @@ async def run_action_batch(
     `type_text` supports `\\t` (Tab), `\\n` (Enter), and inline key tokens like `{tab}`, `{enter}`,
     `{f2}`, `{ctrl+b}`, `{alt+f1}` — pack full table rows or formatted lines into 1 `type_text`
     step instead of splitting every cell/key into separate JSON objects!
+    Example: `[{"action":"hotkey","keys":["win"]},{"action":"type_text","text":"Excel{enter}","checkpoint":"window_changed","checkpoint_value":"excel","wait_ms":3500}]`.
     Set skip_post_snapshot=True on intermediate batches to shave ~200-700ms per batch.
     Actions: move, click, double_click, right_click, type_text, hotkey (e.g. ['win'], ['enter'],
     ['ctrl','l']), scroll, focus, wait. Optionally pass save_as_skill='...' to cache macros."""

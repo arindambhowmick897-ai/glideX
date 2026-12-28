@@ -41,8 +41,10 @@ cd glideX
 .\install.ps1
 ```
 
-### 2. Connect to Any AI Agent (MCP)
-Add to your MCP client config (`~/.gemini/config/mcp_config.json`, Claude Desktop, Cursor, etc.):
+### 2. Connect to Any AI Agent (Universal MCP)
+`glideX` uses standard **MCP over `stdio`** with **45 s timeout-safe polling** (never trips Claude Desktop / Cursor / Windsurf's 60 s tool timeout), **strict JSON-RPC stdout hygiene**, and **friendly action schema aliases** so it works seamlessly with every MCP client:
+
+- **Antigravity** (`~/.gemini/config/mcp_config.json`), **Claude Desktop** (`%APPDATA%\Claude\claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`), **Windsurf** (`~/.codeium/windsurf/mcp_config.json`), **Gemini CLI** (`~/.gemini/settings.json`):
 
 ```json
 {
@@ -56,6 +58,24 @@ Add to your MCP client config (`~/.gemini/config/mcp_config.json`, Claude Deskto
         "GLIDE_VISION_BACKEND": "auto",
         "GLIDE_OLLAMA_VISION_MODEL": "qwen2.5vl:3b"
       }
+    }
+  }
+}
+```
+
+- **Claude Code (CLI):**
+```powershell
+claude mcp add glideX -- uv --directory "C:/path/to/glideX" run glidex
+```
+
+- **VS Code Copilot (`.vscode/mcp.json`):**
+```json
+{
+  "servers": {
+    "glideX": {
+      "type": "stdio",
+      "command": "uv",
+      "args": ["--directory", "C:/path/to/glideX", "run", "glidex"]
     }
   }
 }
