@@ -72,6 +72,8 @@ class TeachOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._steps: list[TeachStep] = []
+        self._target_hwnd: int = 0
+        self._bar_hwnd: int = 0
         self._anim_start: float = time.monotonic()
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS smooth pointer animation
@@ -90,9 +92,16 @@ class TeachOverlayWindow(QWidget):
     def steps(self) -> list[TeachStep]:
         return list(self._steps)
 
-    def set_steps(self, steps: list[TeachStep]) -> None:
+    def set_steps(
+        self,
+        steps: list[TeachStep],
+        target_hwnd: int = 0,
+        bar_hwnd: int = 0,
+    ) -> None:
         valid = [s for s in steps if s.bbox is not None]
         self._steps = valid
+        self._target_hwnd = int(target_hwnd or 0)
+        self._bar_hwnd = int(bar_hwnd or 0)
         if self._steps:
             self._anim_start = time.monotonic()
             self._sync_virtual_geometry()
@@ -106,10 +115,30 @@ class TeachOverlayWindow(QWidget):
 
     def clear_steps(self) -> None:
         self._steps = []
+        self._target_hwnd = 0
         if self._timer.isActive():
             self._timer.stop()
         self.update()
         self.hide()
+
+    def _is_target_window_active(self) -> bool:
+        """Show arrows ONLY when the taught window (or the glideX bar over it) is in the foreground."""
+        if not IS_WINDOWS or not self._target_hwnd:
+            return True
+        try:
+            u32 = ctypes.windll.user32
+            if not u32.IsWindow(self._target_hwnd) or u32.IsIconic(self._target_hwnd):
+                return False
+            fg = int(u32.GetForegroundWindow() or 0)
+            if fg == self._target_hwnd:
+                return True
+            # Keep visible while user clicks Next/Prev on the glideX bar, as long as target window
+            # is still directly behind it (not covered by another full app)
+            if self._bar_hwnd and fg == self._bar_hwnd:
+                return True
+            return False
+        except Exception:
+            return True
 
     def _choose_anchor_and_direction(
         self,
@@ -153,7 +182,7 @@ class TeachOverlayWindow(QWidget):
         return tip, tail, QRectF(cx, cy, card_w, card_h)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
-        if not self._steps:
+        if not self._steps or not self._is_target_window_active():
             return
 
         elapsed = max(0.0, time.monotonic() - self._anim_start)

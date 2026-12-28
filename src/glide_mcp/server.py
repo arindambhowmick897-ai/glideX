@@ -842,6 +842,7 @@ class GlideSessionController:
             {
                 "type": "show_teach_overlay",
                 "header": reply_message,
+                "target_hwnd": target_win.hwnd if target_win else 0,
                 "steps": [s.model_dump() for s in resolved_steps],
             }
         )

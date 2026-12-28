@@ -265,6 +265,7 @@ class GlideFloatingBar(QWidget):
         self._drag_offset: QPoint | None = None
         self._teach_steps: list[TeachStep] = []
         self._teach_header: str = ""
+        self._teach_target_hwnd: int = 0
         self._teach_index: int = 0
         self._is_collapsed: bool = start_collapsed
         self._is_executing: bool = False
@@ -962,9 +963,14 @@ class GlideFloatingBar(QWidget):
         else:
             self.teach_nav.hide()
         self.show_reply("\n".join(lines), keep_teach_nav=(total > 1))
-        # Point the sleek animated click-through vector arrow at the active step's button!
+        # Point the sleek animated click-through vector arrow at the active step's button
+        # (strictly visible ONLY when the taught target window is active!)
         if step.bbox is not None:
-            self._teach_overlay.set_steps([step])
+            self._teach_overlay.set_steps(
+                [step],
+                target_hwnd=self._teach_target_hwnd,
+                bar_hwnd=int(self.winId()),
+            )
         else:
             self._teach_overlay.clear_steps()
 
@@ -978,9 +984,15 @@ class GlideFloatingBar(QWidget):
             self._teach_index -= 1
             self._render_current_teach_step()
 
-    def show_teach_steps(self, steps: list[TeachStep], header: str = "") -> None:
+    def show_teach_steps(
+        self,
+        steps: list[TeachStep],
+        header: str = "",
+        target_hwnd: int = 0,
+    ) -> None:
         self._teach_steps = list(steps)
         self._teach_header = header
+        self._teach_target_hwnd = int(target_hwnd or 0)
         self._teach_index = 0
         if self._teach_steps:
             self.set_executing(False)
@@ -989,6 +1001,7 @@ class GlideFloatingBar(QWidget):
     def clear_teach_steps(self) -> None:
         self._teach_steps = []
         self._teach_header = ""
+        self._teach_target_hwnd = 0
         self._teach_index = 0
         self.hide_reply()
 
@@ -1034,7 +1047,11 @@ class GlideFloatingBar(QWidget):
         elif mtype == "show_teach_overlay":
             raw_steps = msg.get("steps") or []
             steps = [TeachStep(**s) for s in raw_steps]
-            self.show_teach_steps(steps, header=str(msg.get("header") or ""))
+            self.show_teach_steps(
+                steps,
+                header=str(msg.get("header") or ""),
+                target_hwnd=int(msg.get("target_hwnd") or 0),
+            )
         elif mtype == "clear_teach_overlay":
             self.clear_teach_steps()
         elif mtype == "request_human_confirm":
