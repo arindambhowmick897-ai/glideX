@@ -20,8 +20,8 @@ import sys
 import threading
 from typing import Any
 
-from PySide6.QtCore import QPoint, QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QCursor, QFont, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QPoint, QPointF, QRect, QRectF, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QCursor, QFont, QFontMetrics, QPainter, QPainterPath, QPen
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -308,7 +308,7 @@ class GlideFloatingBar(QWidget):
         # Clean reply / Teach Mode card sits ABOVE the pill/orb (since bar lives at bottom of screen!)
         self.reply_card = QFrame(self)
         self.reply_card.setObjectName("replyCard")
-        self.reply_card.setMaximumWidth(448)
+        self.reply_card.setFixedWidth(410)
         self.reply_card.setStyleSheet(
             """
             #replyCard {
@@ -330,7 +330,8 @@ class GlideFloatingBar(QWidget):
         self.reply_scroll.setFrameShape(QFrame.Shape.NoFrame)
         self.reply_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.reply_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
-        self.reply_scroll.setMaximumHeight(220)
+        self.reply_scroll.setMinimumWidth(346)
+        self.reply_scroll.setMaximumHeight(240)
         self.reply_scroll.setStyleSheet(
             """
             QScrollArea { background: transparent; border: none; }
@@ -341,15 +342,19 @@ class GlideFloatingBar(QWidget):
                 margin: 2px 0 2px 2px;
             }
             QScrollBar::handle:vertical {
-                background: rgba(161, 161, 170, 110);
+                background: rgba(161, 161, 170, 120);
                 border-radius: 3px;
                 min-height: 24px;
             }
             QScrollBar::handle:vertical:hover {
-                background: rgba(212, 212, 216, 180);
+                background: rgba(212, 212, 216, 190);
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
+                background: none;
+            }
+            QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical {
+                background: none;
             }
             """
         )
@@ -901,10 +906,15 @@ class GlideFloatingBar(QWidget):
         if not keep_teach_nav:
             self.teach_nav.hide()
         self.reply_label.setText(message)
-        self.reply_label.adjustSize()
-        # Size scroll area snugly to content up to 220px, then scroll smoothly for long guides
-        content_h = self.reply_label.sizeHint().height() + 8
-        self.reply_scroll.setFixedHeight(max(24, min(220, content_h)))
+        # Measure true wrapped text height at the fixed 340px viewport width
+        fm = QFontMetrics(self.reply_label.font())
+        bound = fm.boundingRect(
+            QRect(0, 0, 336, 4000),
+            Qt.TextFlag.TextWordWrap,
+            message,
+        )
+        content_h = bound.height() + 12
+        self.reply_scroll.setFixedHeight(max(24, min(240, content_h)))
         self.reply_scroll.verticalScrollBar().setValue(0)
         self.reply_card.show()
         self._keep_in_screen(rx, by)
