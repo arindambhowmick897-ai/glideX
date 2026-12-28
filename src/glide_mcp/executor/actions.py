@@ -256,42 +256,46 @@ class Win32InputDriver:
                 shift_state = (res >> 8) & 0xFF
                 if vk and shift_state in (0, 1):
                     scan = int(_user32.MapVirtualKeyW(vk, 0))
-                    seq: list[_INPUT] = []
                     if shift_state == 1:
                         shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
-                        seq.append(
+                        _send_inputs(
+                            [
+                                _INPUT(
+                                    type=_INPUT_KEYBOARD,
+                                    union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x10, wScan=shift_scan)),
+                                )
+                            ]
+                        )
+                        time.sleep(0.002)
+                    _send_inputs(
+                        [
                             _INPUT(
                                 type=_INPUT_KEYBOARD,
-                                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x10, wScan=shift_scan)),
-                            )
-                        )
-                    seq.append(
-                        _INPUT(
-                            type=_INPUT_KEYBOARD,
-                            union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan)),
-                        )
-                    )
-                    seq.append(
-                        _INPUT(
-                            type=_INPUT_KEYBOARD,
-                            union=_INPUT_UNION(
-                                ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=_KEYEVENTF_KEYUP)
+                                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan)),
                             ),
-                        )
-                    )
-                    if shift_state == 1:
-                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
-                        seq.append(
                             _INPUT(
                                 type=_INPUT_KEYBOARD,
                                 union=_INPUT_UNION(
-                                    ki=_KEYBDINPUT(
-                                        wVk=0x10, wScan=shift_scan, dwFlags=_KEYEVENTF_KEYUP
-                                    )
+                                    ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=_KEYEVENTF_KEYUP)
                                 ),
-                            )
+                            ),
+                        ]
+                    )
+                    if shift_state == 1:
+                        time.sleep(0.002)
+                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
+                        _send_inputs(
+                            [
+                                _INPUT(
+                                    type=_INPUT_KEYBOARD,
+                                    union=_INPUT_UNION(
+                                        ki=_KEYBDINPUT(
+                                            wVk=0x10, wScan=shift_scan, dwFlags=_KEYEVENTF_KEYUP
+                                        )
+                                    ),
+                                )
+                            ]
                         )
-                    _send_inputs(seq)
                     return
 
         # Fallback to KEYEVENTF_UNICODE for non-ASCII symbols (₹, —, accented chars, emoji)
@@ -312,14 +316,12 @@ class Win32InputDriver:
         self,
         text: str,
         should_abort: Callable[[], bool] | None = None,
-        char_delay_s: float = 0.004,
+        char_delay_s: float = 0.012,
     ) -> None:
         """Type text visibly via real SendInput with \\t, \\n, and {key}/{ctrl+key} support.
 
-        Sends 1 character per SendInput call with 4ms pacing (~250 chars/sec) so:
-        - Windows 11 WinUI 3 apps (Notepad, Settings, etc.) never drop KEYUP or repeat chars.
-        - Typing looks smooth and readable live on screen.
-        - Ctrl+Alt+Esc (`should_abort`) stops immediately on the very next character.
+        Sends 1 character per SendInput call with 12ms pacing (~80 chars/sec) and 35ms after
+        Enter/Tab so Windows 11 WinUI 3 apps (Notepad, Settings) never drop chars or Shift state.
         """
         if not IS_WINDOWS or not text:
             return
@@ -330,7 +332,7 @@ class Win32InputDriver:
             if kind == "hotkey":
                 assert isinstance(payload, list)
                 self.hotkey(payload)
-                time.sleep(0.015)
+                time.sleep(0.035 if payload in (["enter"], ["return"]) else 0.020)
             else:
                 assert isinstance(payload, str)
                 for ch in payload:
