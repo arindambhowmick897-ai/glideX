@@ -108,7 +108,12 @@ def get_window_info(hwnd: int, policy: SecurityPolicyEngine | None = None) -> Wi
 def list_visible_windows(
     policy: SecurityPolicyEngine | None = None,
     include_blocked: bool = False,
-    exclude_title_prefixes: tuple[str, ...] = ("glideX Floating Bar", "glideX Teach Overlay", "Glide MCP"),
+    exclude_title_prefixes: tuple[str, ...] = (
+        "glideX Floating Bar",
+        "glideX Teach Overlay",
+        "Glide MCP",
+        "Recording toolbar",
+    ),
 ) -> list[WindowInfo]:
     """Enumerate top-level visible windows (titles/processes only — no content inspection)."""
     if not IS_WINDOWS:

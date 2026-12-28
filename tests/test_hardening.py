@@ -681,6 +681,26 @@ def test_guarded_selected_priority_preserves_browser_tier_and_caps_at_three():
     assert names2[:4] == ["File0", "File1", "File2", "New"]
 
 
+def test_resolve_active_window_skips_recording_toolbar():
+    """Snipping Tool's floating Recording toolbar must never hijack active_window detection."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.server import GlideSessionController
+
+    rec_bar = WindowInfo(hwnd=10, title="Recording toolbar", process_name="SnippingTool.exe", rect=BoundingBox(left=793, top=0, right=1126, bottom=89))
+    notepad = WindowInfo(hwnd=20, title="Untitled - Notepad", process_name="Notepad.exe", rect=BoundingBox(left=100, top=100, right=900, bottom=700))
+
+    ctrl = GlideSessionController(
+        config=GlideConfig(auto_launch_bar=False, auto_start_ollama=False),
+        foreground_fn=lambda: rec_bar,
+        window_list_fn=lambda: [notepad],
+    )
+    resolved = ctrl._resolve_active_window()
+    assert resolved is not None
+    assert resolved.hwnd == 20
+    assert resolved.title == "Untitled - Notepad"
+
+
+
 
 
 

@@ -159,6 +159,11 @@ if IS_WINDOWS:
     class _INPUT(ctypes.Structure):
         _fields_ = [("type", ctypes.c_ulong), ("union", _INPUT_UNION)]
 
+    _user32.VkKeyScanW.argtypes = [ctypes.c_wchar]
+    _user32.VkKeyScanW.restype = ctypes.c_short
+    _user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
+    _user32.MapVirtualKeyW.restype = ctypes.c_uint
+
     def _send_inputs(inputs: list[_INPUT]) -> None:
         arr = (_INPUT * len(inputs))(*inputs)
         _user32.SendInput(len(inputs), ctypes.byref(arr), ctypes.sizeof(_INPUT))
@@ -242,6 +247,54 @@ class Win32InputDriver:
     def _send_unicode_char(self, ch: str) -> None:
         if not IS_WINDOWS or not ch:
             return
+        # Prefer genuine hardware-equivalent Virtual-Key + ScanCode events via VkKeyScanW
+        # for standard ASCII characters (100% immune to Windows 11 WinUI 3 Notepad VK_PACKET glitches!)
+        if ord(ch) < 128:
+            res = int(_user32.VkKeyScanW(ch))
+            if res != -1:
+                vk = res & 0xFF
+                shift_state = (res >> 8) & 0xFF
+                if vk and shift_state in (0, 1):
+                    scan = int(_user32.MapVirtualKeyW(vk, 0))
+                    seq: list[_INPUT] = []
+                    if shift_state == 1:
+                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
+                        seq.append(
+                            _INPUT(
+                                type=_INPUT_KEYBOARD,
+                                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x10, wScan=shift_scan)),
+                            )
+                        )
+                    seq.append(
+                        _INPUT(
+                            type=_INPUT_KEYBOARD,
+                            union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan)),
+                        )
+                    )
+                    seq.append(
+                        _INPUT(
+                            type=_INPUT_KEYBOARD,
+                            union=_INPUT_UNION(
+                                ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=_KEYEVENTF_KEYUP)
+                            ),
+                        )
+                    )
+                    if shift_state == 1:
+                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
+                        seq.append(
+                            _INPUT(
+                                type=_INPUT_KEYBOARD,
+                                union=_INPUT_UNION(
+                                    ki=_KEYBDINPUT(
+                                        wVk=0x10, wScan=shift_scan, dwFlags=_KEYEVENTF_KEYUP
+                                    )
+                                ),
+                            )
+                        )
+                    _send_inputs(seq)
+                    return
+
+        # Fallback to KEYEVENTF_UNICODE for non-ASCII symbols (₹, —, accented chars, emoji)
         code = ord(ch)
         down = _INPUT(
             type=_INPUT_KEYBOARD,
@@ -253,8 +306,6 @@ class Win32InputDriver:
                 ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
             ),
         )
-        # Send 1 character [down, up] per SendInput call so Windows 11 WinUI 3 apps
-        # (like modern Notepad / RichEditX) never drop KEYUP or trigger auto-repeat glitches!
         _send_inputs([down, up])
 
     def type_text(

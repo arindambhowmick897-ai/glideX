@@ -202,9 +202,11 @@ class GlideSessionController:
         return self._session_active
 
     def _resolve_active_window(self) -> WindowInfo | None:
-        """Resolve whichever real window is currently active (skipping the glideX orb itself)."""
+        """Resolve whichever real window is currently active (skipping glideX orb & Recording toolbar)."""
         fg = self._foreground_fn()
-        if fg is not None and not fg.title.startswith(("glideX Floating Bar", "Glide MCP")):
+        if fg is not None and not fg.title.startswith(
+            ("glideX Floating Bar", "Glide MCP", "Recording toolbar")
+        ):
             return fg
         if self.policy.approved_window is not None:
             refreshed = self._window_lookup_fn(self.policy.approved_window.hwnd)
@@ -223,7 +225,7 @@ class GlideSessionController:
             max_depth=self.config.max_uia_depth,
             max_elements=self.config.max_ui_elements,
         )
-        if len(snap.elements) < 3 and is_ocr_available():
+        if len(snap.elements) < 6 and is_ocr_available():
             try:
                 img, cap_ms = capture_window_region(window.rect)
                 ocr_els, ocr_ms = extract_ocr_elements(
@@ -912,10 +914,11 @@ mcp = FastMCP(
         "and perform every single step visibly with mouse & keyboard so the user watches everything "
         "happen live on screen (with physical user input locked during execution and Ctrl+Alt+Esc "
         "always active for Pause & Redirect).\n"
-        "8. NO BLIND DUPLICATE CREATES: Never repeat a create / New Folder (Ctrl+Shift+N) / Save "
-        "action just because the new item did not appear in the top-80 UIA list — verify by name "
-        "first using `checkpoint='element_present'` + `checkpoint_value='<name>'` (which searches "
-        "the whole window via native FindFirst) or check the address bar/title."
+        "8. NO BLIND DUPLICATE CREATES (FILE EXPLORER & OFFICE): In File Explorer, after navigating "
+        "with Ctrl+L -> path -> Enter, click inside the file list pane before pressing Ctrl+Shift+N "
+        "(New Folder). Never repeat a create / Ctrl+Shift+N / Save action just because the new item "
+        "did not appear in the top-80 UIA list — verify by name first using "
+        "`checkpoint='element_present'` + `checkpoint_value='<name>'` (whole-window FindFirst)."
     ),
 )
 
