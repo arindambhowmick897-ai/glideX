@@ -98,17 +98,22 @@ def test_05_full_screen_navigation_allows_taskbar_and_start_menu_coordinates() -
         assert res.allowed is True, f"Full-screen coord {screen_xy} should be allowed"
 
 
-def test_06_teach_mode_strictly_blocks_all_input_actions() -> None:
+def test_06_teach_mode_allows_safe_explore_and_blocks_typing_hotkeys() -> None:
     policy = SecurityPolicyEngine()
     policy.set_mode(SessionMode.TEACH)
     win = _make_window()
 
     for step in (
         ActionStep(action=ActionType.CLICK, x=300, y=300),
-        ActionStep(action=ActionType.DOUBLE_CLICK, x=300, y=300),
+        ActionStep(action=ActionType.SCROLL, x=300, y=300, scroll_delta=-3),
+    ):
+        res = policy.check_action_allowed(step, resolved_xy=(300, 300), active_window=win)
+        assert res.allowed is True
+
+    for step in (
         ActionStep(action=ActionType.TYPE_TEXT, text="hello"),
         ActionStep(action=ActionType.HOTKEY, keys=["win"]),
-        ActionStep(action=ActionType.SCROLL, x=300, y=300, scroll_delta=-3),
+        ActionStep(action=ActionType.RIGHT_CLICK, x=300, y=300),
     ):
         res = policy.check_action_allowed(step, resolved_xy=(300, 300), active_window=win)
         assert res.allowed is False

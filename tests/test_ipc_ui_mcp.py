@@ -257,8 +257,8 @@ def test_30_mcp_controller_teach_mode_and_bar_prompt_flow() -> None:
         assert shown["shown"] is True
         assert shown["steps_rendered"] == 1
 
-        # Teach mode blocks mouse/keyboard input
-        blocked = ctrl.run_action_batch([{"action": "click", "element_id": "e1", "wait_ms": 0}])
+        # Teach mode allows safe scroll/click exploration but blocks typing & hotkeys
+        blocked = ctrl.run_action_batch([{"action": "type_text", "text": "hello", "wait_ms": 0}])
         assert blocked["success"] is False
         assert driver.calls == []
 

@@ -323,11 +323,18 @@ class SecurityPolicyEngine:
                     self._kill_reason = "Mouse corner failsafe triggered (top-left corner)"
                     return PolicyDecision(False, self._kill_reason)
 
-            # Teach mode is strictly read-only
-            if self._mode == SessionMode.TEACH:
+            # Teach mode allows safe read/explore actions (scroll, click, move, focus, wait)
+            # so the agent can explore a website/app live while demonstrating it, but blocks
+            # arbitrary typing and OS hotkeys (switch to ACT mode to type/edit).
+            if self._mode == SessionMode.TEACH and step.action in (
+                ActionType.TYPE_TEXT,
+                ActionType.HOTKEY,
+                ActionType.RIGHT_CLICK,
+            ):
                 return PolicyDecision(
                     False,
-                    "Blocked in TEACH mode: Teach mode is read-only. Switch to ACT mode to move mouse/type.",
+                    f"Blocked '{step.action.value}' in TEACH mode: Teach mode allows scroll/click "
+                    "exploration only. Switch to ACT mode to type or run hotkeys.",
                 )
 
         # Check whether the active on-screen window is Banking or WhatsApp (LLM allow_destructive

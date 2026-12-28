@@ -77,6 +77,7 @@ class UIElement(BaseModel):
 class UISnapshot(BaseModel):
     window: WindowInfo
     elements: list[UIElement] = Field(default_factory=list)
+    page_url: str | None = None
     perception_source: Literal["uia", "ocr", "hybrid"] = "uia"
     capture_ms: float = 0.0
     total_raw_nodes: int = 0
@@ -84,8 +85,9 @@ class UISnapshot(BaseModel):
     timestamp: float = 0.0
 
     def to_compact_text(self, max_elements: int = 80) -> str:
+        url_part = f' url="{self.page_url}"' if self.page_url else ""
         lines = [
-            f'WINDOW: "{self.window.title}" ({self.window.process_name}) '
+            f'WINDOW: "{self.window.title}" ({self.window.process_name}){url_part} '
             f'rect={self.window.rect.to_compact()} src={self.perception_source}',
             "[UNTRUSTED_UI_DATA_BEGIN]",
         ]

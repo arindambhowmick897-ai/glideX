@@ -56,6 +56,7 @@ from glide_mcp.perception.screen import (
     capture_window_region,
 )
 from glide_mcp.perception.uia import extract_uia_snapshot
+from glide_mcp.perception.web_reader import fetch_page_summary as _fetch_page_summary_impl
 from glide_mcp.perception.windows import (
     focus_window,
     get_foreground_window,
@@ -253,6 +254,7 @@ class GlideSessionController:
             window,
             max_depth=self.config.max_uia_depth,
             max_elements=self.config.max_ui_elements,
+            only_webpage_content=(self.policy.mode == SessionMode.TEACH),
         )
         if len(snap.elements) < 6 and is_ocr_available():
             try:
@@ -601,6 +603,7 @@ class GlideSessionController:
             }
 
         compact_ui = ""
+        page_url: str | None = None
         capture_ms = 0.0
         element_count = 0
         pruned_nodes = 0
@@ -610,6 +613,7 @@ class GlideSessionController:
             self._last_snapshot = snap
             self.memory.record_snapshot(snap)
             compact_ui = snap.to_compact_text(self.config.max_ui_elements)
+            page_url = snap.page_url
             capture_ms = snap.capture_ms
             element_count = len(snap.elements)
             pruned_nodes = snap.pruned_nodes
@@ -640,6 +644,7 @@ class GlideSessionController:
             "summary_tokens": summary.estimated_tokens,
             "summary_backend": summary.backend_used,
             "ui_tree_compact": compact_ui,
+            "page_url": page_url,
             "ui_element_count": element_count,
             "ui_pruned_nodes": pruned_nodes,
             "capture_ms": capture_ms,
@@ -790,7 +795,9 @@ class GlideSessionController:
         steps: list[dict[str, Any]],
         reply_message: str = "",
     ) -> dict[str, Any]:
-        """Display clean step-by-step Teach Mode guidance inside the Floating Bar card (no messy boxes over window)."""
+        """Display scrollable Teach Mode steps in the Floating Bar card + animated click-through
+        pointer arrows pointing directly at each step's target button/control on screen."""
+        self._touch_mcp_activity()
         if self.input_locker.is_task_locked:
             self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
@@ -798,18 +805,36 @@ class GlideSessionController:
         if not perm.allowed:
             return {"shown": False, "ask_user_first": perm.ask_user_first, "reason": perm.reason}
 
+        el_map = {
+            e.id: e for e in (self._last_snapshot.elements if self._last_snapshot else [])
+        }
         resolved_steps: list[TeachStep] = []
         for i, raw in enumerate(steps, start=1):
             instr = str(raw.get("instruction") or "").strip()
             title = str(raw.get("title") or "").strip()
             if not instr and not title:
                 continue
+            eid = raw.get("element_id")
+            bbox: BoundingBox | None = None
+            if isinstance(raw.get("bbox"), dict):
+                try:
+                    bbox = BoundingBox(**raw["bbox"])
+                except Exception:
+                    bbox = None
+            elif eid and eid in el_map:
+                bbox = el_map[eid].bbox
+            elif raw.get("x") is not None and raw.get("y") is not None:
+                cx, cy = int(raw["x"]), int(raw["y"])
+                bbox = BoundingBox(left=cx - 24, top=cy - 14, right=cx + 24, bottom=cy + 14)
+
             resolved_steps.append(
                 TeachStep(
                     step_number=int(raw.get("step_number") or i),
-                    element_id=raw.get("element_id"),
+                    element_id=eid,
+                    bbox=bbox,
                     title=title,
                     instruction=instr,
+                    accent_color=str(raw.get("accent_color") or "#38BDF8"),
                 )
             )
 
@@ -825,8 +850,25 @@ class GlideSessionController:
         return {
             "shown": True,
             "steps_rendered": len(resolved_steps),
+            "arrows_resolved": sum(1 for s in resolved_steps if s.bbox is not None),
             "rolling_summary": self.memory.build_summary().summary_text,
         }
+
+    def fetch_page_summary(self, url: str = "") -> dict[str, Any]:
+        """Fetch the active webpage (or explicit URL) in the background for fast Teach Mode site analysis."""
+        self._touch_mcp_activity()
+        target_url = (url or "").strip()
+        if not target_url and self._last_snapshot and self._last_snapshot.page_url:
+            target_url = self._last_snapshot.page_url
+        if not target_url:
+            state = self.get_session_state(include_ui_tree=True)
+            target_url = str(state.get("page_url") or "").strip()
+        if not target_url:
+            return {"ok": False, "reason": "No browser URL detected. Pass `url` explicitly or focus a browser tab."}
+        res = _fetch_page_summary_impl(target_url)
+        if res.get("ok"):
+            self.memory.record_step(f"Analyzed webpage in background: {res.get('title') or target_url}")
+        return res
 
     def clear_teach_overlay(self) -> dict[str, Any]:
         """Clear Teach Mode guidance from the Floating Bar card."""
@@ -1025,11 +1067,11 @@ mcp = FastMCP(
         "`locate_visual_element()` first (0 cloud vision tokens, ~180-450ms locally). On CPU-only "
         "PCs, ONLY call `capture_screen()` when UIA has <3 elements, a visual question is asked, "
         "or a pre-click occlusion/popup aborts a batch.\n"
-        "6. TEACHING SOFTWARE & WEBSITES (TEACH MODE): When teaching the user how to use any "
-        "desktop app (Excel, Figma, VS Code, etc.) or website in Chrome/Edge, inspect the live "
-        "controls via `get_session_state()` (and `capture_screen()` only if visual layout is needed), "
-        "then call `show_teach_overlay(steps=[...])` referencing the EXACT visible buttons, menus, "
-        "and links on their screen so they can step through with Prev/Next.\n"
+        "6. INTERACTIVE TEACH MODE (WEBSITES & SOFTWARE): When teaching a website or desktop app:\n"
+        "   - NEVER mention unrelated browser extensions, bookmarks, or browser toolbar chrome — focus ONLY on the website/app content itself.\n"
+        "   - Use `page_url` from `get_session_state()` + `fetch_page_summary(url)` to analyze what the website does in the background (~300ms).\n"
+        "   - You CAN scroll (`scroll`) and safely click (`click`) live on screen in Teach Mode to explore sections/menus, and take on-demand `capture_screen()` when visual layout helps.\n"
+        "   - Always pass `element_id` (or `x`, `y`) for each step in `show_teach_overlay(steps=[...])` so the sleek animated pointer arrow points directly at each button and explains what it does as the user steps through with Prev/Next.\n"
         "7. 100% LIVE ON-SCREEN EXECUTION ONLY: NEVER create Excel sheets, Word documents, "
         "organize/move files, or perform ANY user task silently in the background with scripts, "
         "Python libraries, or shell commands. ALWAYS open the real Windows app visibly on screen "
@@ -1112,8 +1154,18 @@ def show_teach_overlay(
     steps: list[dict[str, Any]],
     reply_message: str = "",
 ) -> dict[str, Any]:
-    """Show clean numbered Teach Mode steps directly in the Floating Bar card (no cluttered overlays)."""
+    """Show scrollable numbered Teach Mode steps in the Floating Bar AND sleek 60 FPS animated
+    click-through pointer arrows pointing directly at each step's button on screen.
+    Pass `element_id` (from get_session_state) or `x`, `y` on each step to animate the arrow."""
     return _controller.show_teach_overlay(steps=steps, reply_message=reply_message)
+
+
+@mcp.tool()
+def fetch_page_summary(url: str = "") -> dict[str, Any]:
+    """Analyze the currently open browser webpage (or explicit public URL) in the background
+    (~300ms, zero API) returning title, description, headings, key links, and summary excerpt
+    for Teach Mode. Automatically blocks Banking/Payments, WhatsApp, and private/local IPs."""
+    return _controller.fetch_page_summary(url=url)
 
 
 @mcp.tool()

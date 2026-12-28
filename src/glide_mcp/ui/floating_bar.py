@@ -31,6 +31,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QMenu,
     QPushButton,
+    QScrollArea,
     QVBoxLayout,
     QWidget,
 )
@@ -45,6 +46,7 @@ from glide_mcp.models import SessionMode, TeachStep, UISnapshot, WindowInfo
 from glide_mcp.perception.uia import extract_uia_snapshot
 from glide_mcp.perception.windows import get_foreground_window, list_visible_windows
 from glide_mcp.security import SecurityPolicyEngine
+from glide_mcp.ui.overlay import TeachOverlayWindow
 
 
 class _CircularOrbButton(QWidget):
@@ -269,6 +271,7 @@ class GlideFloatingBar(QWidget):
         self._pending_confirm: dict[str, Any] | None = None
         self._global_hotkey_registered: bool = False
         self._global_hotkey_id: int = 0x4758  # 'GX'
+        self._teach_overlay = TeachOverlayWindow()
 
         self.setWindowTitle("glideX Floating Bar")
         self.setWindowFlags(
@@ -322,11 +325,42 @@ class GlideFloatingBar(QWidget):
         reply_top = QHBoxLayout()
         reply_top.setSpacing(8)
 
-        self.reply_label = QLabel("", self.reply_card)
+        self.reply_scroll = QScrollArea(self.reply_card)
+        self.reply_scroll.setWidgetResizable(True)
+        self.reply_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        self.reply_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.reply_scroll.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAsNeeded)
+        self.reply_scroll.setMaximumHeight(220)
+        self.reply_scroll.setStyleSheet(
+            """
+            QScrollArea { background: transparent; border: none; }
+            QScrollArea > QWidget > QWidget { background: transparent; }
+            QScrollBar:vertical {
+                background: transparent;
+                width: 6px;
+                margin: 2px 0 2px 2px;
+            }
+            QScrollBar::handle:vertical {
+                background: rgba(161, 161, 170, 110);
+                border-radius: 3px;
+                min-height: 24px;
+            }
+            QScrollBar::handle:vertical:hover {
+                background: rgba(212, 212, 216, 180);
+            }
+            QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
+                height: 0px;
+            }
+            """
+        )
+
+        self.reply_label = QLabel("", self.reply_scroll)
         self.reply_label.setWordWrap(True)
         self.reply_label.setFont(QFont("Segoe UI", 9))
-        self.reply_label.setStyleSheet("color: #E4E4E7; background: transparent; border: none;")
-        reply_top.addWidget(self.reply_label, 1)
+        self.reply_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        self.reply_label.setStyleSheet("color: #E4E4E7; background: transparent; border: none; padding-right: 4px;")
+        self.reply_scroll.setWidget(self.reply_label)
+        reply_top.addWidget(self.reply_scroll, 1)
 
         dismiss_btn = QPushButton("×", self.reply_card)
         dismiss_btn.setFixedSize(20, 20)
@@ -844,6 +878,7 @@ class GlideFloatingBar(QWidget):
 
     def closeEvent(self, event) -> None:  # noqa: N802
         self._unregister_global_kill_hotkey()
+        self._teach_overlay.clear_steps()
         super().closeEvent(event)
 
     def nativeEvent(self, event_type, message):  # noqa: N802
@@ -866,6 +901,11 @@ class GlideFloatingBar(QWidget):
         if not keep_teach_nav:
             self.teach_nav.hide()
         self.reply_label.setText(message)
+        self.reply_label.adjustSize()
+        # Size scroll area snugly to content up to 220px, then scroll smoothly for long guides
+        content_h = self.reply_label.sizeHint().height() + 8
+        self.reply_scroll.setFixedHeight(max(24, min(220, content_h)))
+        self.reply_scroll.verticalScrollBar().setValue(0)
         self.reply_card.show()
         self._keep_in_screen(rx, by)
 
@@ -874,11 +914,13 @@ class GlideFloatingBar(QWidget):
         by = self.y() + self.height()
         self.teach_nav.hide()
         self.reply_card.hide()
+        self._teach_overlay.clear_steps()
         self._keep_in_screen(rx, by)
 
     def _render_current_teach_step(self) -> None:
         if not self._teach_steps:
             self.teach_nav.hide()
+            self._teach_overlay.clear_steps()
             return
         total = len(self._teach_steps)
         self._teach_index = max(0, min(self._teach_index, total - 1))
@@ -897,6 +939,11 @@ class GlideFloatingBar(QWidget):
         else:
             self.teach_nav.hide()
         self.show_reply("\n".join(lines), keep_teach_nav=(total > 1))
+        # Point the sleek animated click-through vector arrow at the active step's button!
+        if step.bbox is not None:
+            self._teach_overlay.set_steps([step])
+        else:
+            self._teach_overlay.clear_steps()
 
     def next_teach_step(self) -> None:
         if self._teach_index + 1 < len(self._teach_steps):
@@ -938,6 +985,7 @@ class GlideFloatingBar(QWidget):
         self.policy.trigger_kill_switch("User stopped Glide")
         self.attached_window = None
         self._teach_steps = []
+        self._teach_overlay.clear_steps()
         if self.ipc_client is not None:
             self.ipc_client.send({"type": "kill_switch", "reason": "Floating orb stop"})
             self.ipc_client.send({"type": "bar_closed"})

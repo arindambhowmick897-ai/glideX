@@ -14,6 +14,7 @@ import time
 from dataclasses import dataclass
 
 from glide_mcp.models import BoundingBox, UIElement, UISnapshot, WindowInfo
+from glide_mcp.perception.web_reader import normalize_browser_url
 from glide_mcp.security import redact_secrets
 
 # Windows UIA ControlType IDs (from UIAutomationClient.h)
@@ -104,10 +105,30 @@ class RawUIANode:
     is_selected: bool = False
 
 
+def extract_page_url_from_nodes(raw_nodes: list[RawUIANode]) -> str | None:
+    """Extract the active webpage URL from browser address-bar EditControl nodes."""
+    for node in raw_nodes:
+        if node.control_type == "EditControl" and node.value:
+            low_name = (node.name or "").lower()
+            if any(k in low_name for k in ("address", "url", "search or enter", "location")):
+                norm = normalize_browser_url(node.value)
+                if norm:
+                    return norm
+    # Fallback: any EditControl whose value looks like an http(s) URL
+    for node in raw_nodes:
+        if node.control_type == "EditControl" and node.value:
+            if node.value.strip().lower().startswith(("http://", "https://")):
+                norm = normalize_browser_url(node.value)
+                if norm:
+                    return norm
+    return None
+
+
 def prune_uia_nodes(
     raw_nodes: list[RawUIANode],
     window_rect: BoundingBox,
     max_elements: int = 80,
+    only_webpage_content: bool = False,
 ) -> tuple[list[UIElement], int]:
     """Filter, clip, deduplicate, and compact raw UIA nodes into short-ID UIElements.
 
@@ -184,8 +205,13 @@ def prune_uia_nodes(
         # 0 = interactive controls inside the webpage (forms, buttons, links, inputs)
         # 1 = informative text inside the webpage or browser address bar (Input above doc)
         # 2 = browser tab strip & toolbar buttons (kept only if budget remains)
+        # In Teach Mode on a browser, strictly exclude browser chrome/extensions/tab-strip
+        # outside the webpage Document viewport so the agent ONLY teaches the website itself!
         if doc_rect is not None:
             in_doc = doc_rect.contains_point(cx, cy) and node.control_type != "DocumentControl"
+            if only_webpage_content and not in_doc:
+                pruned += 1
+                continue
             if in_doc and is_interactive:
                 priority = 0
             elif in_doc or (short_role == "Input" and cy < doc_rect.top):
@@ -383,6 +409,7 @@ def extract_uia_snapshot(
     max_elements: int = 60,
     max_ms: float = 180.0,
     hard_timeout_s: float = 0.45,
+    only_webpage_content: bool = False,
 ) -> UISnapshot:
     """Capture a pruned UIA snapshot with a hard wall-clock timeout (~450ms max).
 
@@ -414,12 +441,19 @@ def extract_uia_snapshot(
                 # Hard timeout hit — remember this slow window for 30s so we never re-hang!
                 _mark_slow_uia(window.hwnd, window.title)
 
-    kept, pruned = prune_uia_nodes(raw_nodes, window.rect, max_elements=max_elements)
+    page_url = extract_page_url_from_nodes(raw_nodes)
+    kept, pruned = prune_uia_nodes(
+        raw_nodes,
+        window.rect,
+        max_elements=max_elements,
+        only_webpage_content=only_webpage_content,
+    )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
     return UISnapshot(
         window=window,
         elements=kept,
+        page_url=page_url,
         perception_source="uia",
         capture_ms=round(elapsed_ms, 2),
         total_raw_nodes=len(raw_nodes),

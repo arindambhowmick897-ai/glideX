@@ -758,6 +758,73 @@ def test_wait_for_bar_prompt_async_closes_session_on_cancel():
     assert ctrl.is_active is False
 
 
+def test_teach_mode_filters_browser_extensions_extracts_url_and_allows_scroll_click():
+    """Teach mode strips browser extensions/chrome outside DocumentControl, extracts URL, and allows safe scroll/click."""
+    from glide_mcp.perception.uia import RawUIANode, extract_page_url_from_nodes, prune_uia_nodes
+    from glide_mcp.perception.web_reader import is_url_safe_to_fetch, parse_html_summary
+
+    win_rect = BoundingBox(left=0, top=0, right=1400, bottom=900)
+    addr = RawUIANode("EditControl", "Address and search bar", "github.com/arindambhowmick897-ai/glideX", BoundingBox(left=120, top=40, right=900, bottom=70))
+    ext_btn = RawUIANode("ButtonControl", "uBlock Origin Extension", None, BoundingBox(left=1100, top=40, right=1140, bottom=70))
+    doc = RawUIANode("DocumentControl", "GitHub", None, BoundingBox(left=0, top=110, right=1400, bottom=900))
+    page_btn = RawUIANode("ButtonControl", "New repository", None, BoundingBox(left=200, top=220, right=340, bottom=255))
+
+    assert extract_page_url_from_nodes([addr, ext_btn, doc, page_btn]) == "https://github.com/arindambhowmick897-ai/glideX"
+
+    kept, _ = prune_uia_nodes([addr, ext_btn, doc, page_btn], win_rect, max_elements=40, only_webpage_content=True)
+    names = [e.name for e in kept]
+    assert "New repository" in names
+    assert "uBlock Origin Extension" not in names
+
+    # Background HTML parser + safety guards
+    parsed = parse_html_summary("<html><head><title>Demo Site</title></head><body><h1>Welcome</h1><a href='/docs'>Docs</a></body></html>", "https://example.com")
+    assert parsed["ok"] is True
+    assert parsed["title"] == "Demo Site"
+    assert "Welcome" in parsed["headings"]
+    assert "Docs" in parsed["key_links"]
+    assert is_url_safe_to_fetch("https://web.whatsapp.com")[0] is False
+    assert is_url_safe_to_fetch("http://127.0.0.1:8080")[0] is False
+    assert is_url_safe_to_fetch("https://example.com")[0] is True
+
+    # Teach mode allows scroll/click exploration but blocks typing/hotkeys
+    pol = SecurityPolicyEngine()
+    pol.set_mode(SessionMode.TEACH)
+    assert pol.check_action_allowed(ActionStep(action=ActionType.SCROLL, x=500, y=500, scroll_delta=-3)).allowed is True
+    assert pol.check_action_allowed(ActionStep(action=ActionType.CLICK, x=250, y=235)).allowed is True
+    assert pol.check_action_allowed(ActionStep(action=ActionType.TYPE_TEXT, text="abc")).allowed is False
+    assert pol.check_action_allowed(ActionStep(action=ActionType.HOTKEY, keys=["ctrl", "w"])).allowed is False
+
+
+def test_show_teach_overlay_resolves_element_id_bbox_for_animated_arrow():
+    """show_teach_overlay resolves element_id from last snapshot into bbox for the animated arrow overlay."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.models import UIElement
+    from glide_mcp.server import GlideSessionController
+
+    win = WindowInfo(hwnd=33, title="GitHub - Edge", process_name="msedge.exe", rect=BoundingBox(left=0, top=0, right=1400, bottom=900))
+    el = UIElement(id="e1", role="Button", name="New", bbox=BoundingBox(left=200, top=220, right=280, bottom=252))
+    snap = UISnapshot(window=win, elements=[el], page_url="https://github.com")
+
+    ctrl = GlideSessionController(
+        config=GlideConfig(auto_launch_bar=False, auto_start_ollama=False),
+        foreground_fn=lambda: win,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        snapshot_fn=lambda _w: snap,
+    )
+    ctrl.start_session(mode="teach", goal="Teach GitHub", include_initial_state=True)
+    try:
+        res = ctrl.show_teach_overlay(
+            steps=[{"title": "Create Repo", "instruction": "Click New to create a repository.", "element_id": "e1"}],
+            reply_message="Quick GitHub tour:",
+        )
+        assert res["shown"] is True
+        assert res["arrows_resolved"] == 1
+    finally:
+        ctrl.end_session()
+
+
+
 
 
 
