@@ -163,6 +163,8 @@ if IS_WINDOWS:
     _user32.VkKeyScanW.restype = ctypes.c_short
     _user32.MapVirtualKeyW.argtypes = [ctypes.c_uint, ctypes.c_uint]
     _user32.MapVirtualKeyW.restype = ctypes.c_uint
+    _user32.GetKeyState.argtypes = [ctypes.c_int]
+    _user32.GetKeyState.restype = ctypes.c_short
 
     def _send_inputs(inputs: list[_INPUT]) -> None:
         arr = (_INPUT * len(inputs))(*inputs)
@@ -255,47 +257,53 @@ class Win32InputDriver:
                 vk = res & 0xFF
                 shift_state = (res >> 8) & 0xFF
                 if vk and shift_state in (0, 1):
+                    # Respect physical Caps Lock state so Word/Excel/file names never invert case!
+                    if ch.isalpha() and bool(_user32.GetKeyState(0x14) & 1):
+                        shift_state ^= 1
                     scan = int(_user32.MapVirtualKeyW(vk, 0))
-                    if shift_state == 1:
-                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
+                    shift_scan = int(_user32.MapVirtualKeyW(0x10, 0)) if shift_state == 1 else 0
+                    shift_pressed = False
+                    try:
+                        if shift_state == 1:
+                            _send_inputs(
+                                [
+                                    _INPUT(
+                                        type=_INPUT_KEYBOARD,
+                                        union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x10, wScan=shift_scan)),
+                                    )
+                                ]
+                            )
+                            shift_pressed = True
+                            time.sleep(0.002)
                         _send_inputs(
                             [
                                 _INPUT(
                                     type=_INPUT_KEYBOARD,
-                                    union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x10, wScan=shift_scan)),
-                                )
-                            ]
-                        )
-                        time.sleep(0.002)
-                    _send_inputs(
-                        [
-                            _INPUT(
-                                type=_INPUT_KEYBOARD,
-                                union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan)),
-                            ),
-                            _INPUT(
-                                type=_INPUT_KEYBOARD,
-                                union=_INPUT_UNION(
-                                    ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=_KEYEVENTF_KEYUP)
+                                    union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=vk, wScan=scan)),
                                 ),
-                            ),
-                        ]
-                    )
-                    if shift_state == 1:
-                        time.sleep(0.002)
-                        shift_scan = int(_user32.MapVirtualKeyW(0x10, 0))
-                        _send_inputs(
-                            [
                                 _INPUT(
                                     type=_INPUT_KEYBOARD,
                                     union=_INPUT_UNION(
-                                        ki=_KEYBDINPUT(
-                                            wVk=0x10, wScan=shift_scan, dwFlags=_KEYEVENTF_KEYUP
-                                        )
+                                        ki=_KEYBDINPUT(wVk=vk, wScan=scan, dwFlags=_KEYEVENTF_KEYUP)
                                     ),
-                                )
+                                ),
                             ]
                         )
+                    finally:
+                        if shift_pressed:
+                            time.sleep(0.002)
+                            _send_inputs(
+                                [
+                                    _INPUT(
+                                        type=_INPUT_KEYBOARD,
+                                        union=_INPUT_UNION(
+                                            ki=_KEYBDINPUT(
+                                                wVk=0x10, wScan=shift_scan, dwFlags=_KEYEVENTF_KEYUP
+                                            )
+                                        ),
+                                    )
+                                ]
+                            )
                     return
 
         # Fallback to KEYEVENTF_UNICODE for non-ASCII symbols (₹, —, accented chars, emoji)
@@ -316,16 +324,19 @@ class Win32InputDriver:
         self,
         text: str,
         should_abort: Callable[[], bool] | None = None,
-        char_delay_s: float = 0.012,
+        char_delay_s: float = 0.005,
+        on_progress: Callable[[], None] | None = None,
     ) -> None:
         """Type text visibly via real SendInput with \\t, \\n, and {key}/{ctrl+key} support.
 
-        Sends 1 character per SendInput call with 12ms pacing (~80 chars/sec) and 35ms after
-        Enter/Tab so Windows 11 WinUI 3 apps (Notepad, Settings) never drop chars or Shift state.
+        Uses adaptive pacing (5ms on classic Win32 apps like Word/Excel, 12ms on WinUI 3 apps
+        like Notepad), checks Ctrl+Alt+Esc (`should_abort`) on every character, and refreshes
+        the input-lock watchdog (`on_progress`) every 80 characters on long documents.
         """
         if not IS_WINDOWS or not text:
             return
         segments = parse_type_text_segments(text)
+        chars_typed = 0
         for kind, payload in segments:
             if should_abort is not None and should_abort():
                 return
@@ -339,6 +350,9 @@ class Win32InputDriver:
                     if should_abort is not None and should_abort():
                         return
                     self._send_unicode_char(ch)
+                    chars_typed += 1
+                    if on_progress is not None and chars_typed % 80 == 0:
+                        on_progress()
                     if char_delay_s > 0:
                         time.sleep(char_delay_s)
 

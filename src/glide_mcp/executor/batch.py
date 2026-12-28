@@ -190,9 +190,9 @@ class BatchExecutor:
         element_map = {el.id: el for el in (current_snapshot.elements if current_snapshot else [])}
         aborted_reason: str | None = None
 
-        # Lock physical user mouse & keyboard for the duration of the batch so accidental
-        # bumps never hamper execution — while Ctrl+Alt+Esc always triggers instant revoke!
-        if self._screen_monitor is not None and hasattr(self._screen_monitor, "set_active"):
+        # Only run LiveScreenMonitor at 8 FPS if this batch actually uses UI_CHANGED checkpoints
+        needs_live_diff = any(s.checkpoint == CheckpointType.UI_CHANGED for s in steps)
+        if needs_live_diff and self._screen_monitor is not None and hasattr(self._screen_monitor, "set_active"):
             self._screen_monitor.set_active(True)
         last_live_win: WindowInfo | None = None
         prev_was_typing = False
@@ -297,10 +297,31 @@ class BatchExecutor:
                         self.driver.right_click(xy[0], xy[1])
                     elif step.action == ActionType.TYPE_TEXT:
                         if isinstance(self.driver, Win32InputDriver):
-                            self.driver.type_text(
-                                step.text or "",
-                                should_abort=lambda: self.policy.is_killed or self.policy.is_paused,
+                            proc_low = (live_win.process_name or "").strip().lower() if live_win else ""
+                            # WinUI 3 apps (modern Notepad, Settings) need 12ms pacing; classic Win32
+                            # apps (Word, Excel, browsers) run cleanly at fast 5ms pacing!
+                            is_winui = proc_low in (
+                                "notepad.exe",
+                                "applicationframehost.exe",
+                                "systemsettings.exe",
                             )
+                            delay_s = 0.012 if is_winui else 0.005
+                            # Pause LiveScreenMonitor during typing so PIL never competes with WH_KEYBOARD_LL for the GIL
+                            has_pause = self._screen_monitor is not None and hasattr(
+                                self._screen_monitor, "set_paused"
+                            )
+                            if has_pause and self._screen_monitor is not None:
+                                self._screen_monitor.set_paused(True)
+                            try:
+                                self.driver.type_text(
+                                    step.text or "",
+                                    should_abort=lambda: self.policy.is_killed or self.policy.is_paused,
+                                    char_delay_s=delay_s,
+                                    on_progress=self._input_locker.heartbeat,
+                                )
+                            finally:
+                                if has_pause and self._screen_monitor is not None:
+                                    self._screen_monitor.set_paused(False)
                         else:
                             self.driver.type_text(step.text or "")
                     elif step.action == ActionType.HOTKEY:

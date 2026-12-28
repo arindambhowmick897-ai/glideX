@@ -99,6 +99,7 @@ class LiveScreenMonitor:
         self.fps = max(1.0, min(fps, 15.0))
         self.idle_fps = max(0.5, min(idle_fps, self.fps))
         self._active_mode = False
+        self._paused = False
         self._running = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -129,8 +130,12 @@ class LiveScreenMonitor:
         self._thread.start()
 
     def set_active(self, active: bool) -> None:
-        """Switch between high-FPS active mode (during batches) and low-CPU idle mode."""
+        """Switch between high-FPS active mode (during UI_CHANGED batches) and low-CPU idle mode."""
         self._active_mode = active
+
+    def set_paused(self, paused: bool) -> None:
+        """Temporarily pause frame grabs during live typing so PIL never competes for the Python GIL."""
+        self._paused = paused
 
     def stop(self) -> None:
         self._running = False
@@ -142,6 +147,9 @@ class LiveScreenMonitor:
             with mss.MSS() as sct:
                 mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 while self._running:
+                    if self._paused:
+                        time.sleep(0.05)
+                        continue
                     interval = 1.0 / (self.fps if self._active_mode else self.idle_fps)
                     t0 = time.perf_counter()
                     try:

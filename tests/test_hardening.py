@@ -608,6 +608,17 @@ def test_type_text_sends_per_char_and_respects_abort(monkeypatch):
     driver.type_text("[ ] Check emails\n", should_abort=lambda: len(sent) >= 5, char_delay_s=0.0)
     assert sent == ["[", " ", "]", " ", "C"]
 
+    # on_progress heartbeat fires every 80 characters on long documents
+    heartbeats = {"count": 0}
+    sent.clear()
+    driver.type_text(
+        "a" * 170,
+        char_delay_s=0.0,
+        on_progress=lambda: heartbeats.__setitem__("count", heartbeats["count"] + 1),
+    )
+    assert len(sent) == 170
+    assert heartbeats["count"] == 2
+
 
 def test_element_present_checkpoint_uses_whole_window_findfirst():
     """ELEMENT_PRESENT must find items via FindFirst even when absent from top-80 snapshot."""
