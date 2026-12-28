@@ -76,6 +76,9 @@ class GlideConfig:
     lock_user_input_during_batch: bool = field(
         default_factory=lambda: os.getenv("GLIDE_LOCK_USER_INPUT", "true").lower() == "true"
     )
+    task_lock_watchdog_seconds: float = field(
+        default_factory=lambda: float(os.getenv("GLIDE_TASK_LOCK_WATCHDOG", "45.0"))
+    )
     require_human_confirm_for_restricted: bool = field(
         default_factory=lambda: os.getenv("GLIDE_HUMAN_CONFIRM_RESTRICTED", "true").lower() == "true"
     )

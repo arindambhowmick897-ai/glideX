@@ -134,6 +134,8 @@ class SecurityPolicyEngine:
         self._focused_window: WindowInfo | None = None
         self._kill_switch_triggered: bool = False
         self._kill_reason: str | None = None
+        self._paused: bool = False
+        self._pause_reason: str | None = None
         # Only populated by real human confirmation (orb click / explicit human grant),
         # never blindly by an LLM tool argument alone!
         self._human_confirmed_hwnds: set[int] = set()
@@ -155,10 +157,29 @@ class SecurityPolicyEngine:
         with self._lock:
             return self._kill_switch_triggered
 
+    @property
+    def is_paused(self) -> bool:
+        with self._lock:
+            return self._paused
+
     def reset_kill_switch(self) -> None:
         with self._lock:
             self._kill_switch_triggered = False
             self._kill_reason = None
+            self._paused = False
+            self._pause_reason = None
+
+    def trigger_pause(self, reason: str = "User paused (Ctrl+Alt+Esc)") -> None:
+        """Pause active execution mid-step so the user can redirect without ending the session."""
+        with self._lock:
+            self._paused = True
+            self._pause_reason = reason
+
+    def resume_from_pause(self) -> None:
+        """Resume execution after the user submits a new/redirected instruction."""
+        with self._lock:
+            self._paused = False
+            self._pause_reason = None
 
     def trigger_kill_switch(self, reason: str = "User triggered emergency stop") -> None:
         with self._lock:
@@ -264,6 +285,12 @@ class SecurityPolicyEngine:
                 return PolicyDecision(
                     False, f"Kill switch active: {self._kill_reason or 'stopped'}"
                 )
+            if self._paused:
+                return PolicyDecision(
+                    False,
+                    f"Paused by user ({self._pause_reason or 'Ctrl+Alt+Esc'}) — "
+                    "call wait_for_bar_prompt() to receive the user's new direction.",
+                )
         win = target_window or self._focused_window
         return self.check_window_sensitivity(win)
 
@@ -280,6 +307,12 @@ class SecurityPolicyEngine:
             if self._kill_switch_triggered:
                 return PolicyDecision(
                     False, f"Kill switch active: {self._kill_reason or 'stopped'}"
+                )
+            if self._paused:
+                return PolicyDecision(
+                    False,
+                    f"Paused by user ({self._pause_reason or 'Ctrl+Alt+Esc'}) — "
+                    "call wait_for_bar_prompt() to receive the user's new direction.",
                 )
 
             # Corner failsafe: moving mouse to top-left corner aborts immediately

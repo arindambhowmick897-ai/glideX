@@ -160,6 +160,7 @@ class BatchExecutor:
         steps: list[ActionStep],
         initial_snapshot: UISnapshot | None = None,
         stop_on_failure: bool = True,
+        skip_post_snapshot: bool = False,
     ) -> tuple[BatchResult, UISnapshot | None]:
         """Execute a batch of visible on-screen actions with policy & checkpoint verification."""
         t_batch = time.perf_counter()
@@ -316,7 +317,7 @@ class BatchExecutor:
                     max_wait_s = max(0.15, (step.wait_ms or 1200) / 1000.0)
                     deadline = time.perf_counter() + max_wait_s
                     while time.perf_counter() < deadline:
-                        if self.policy.is_killed:
+                        if self.policy.is_killed or self.policy.is_paused:
                             break
                         now_win = self._foreground_fn()
                         if now_win is not None and now_win.hwnd != before_hwnd:
@@ -396,7 +397,7 @@ class BatchExecutor:
 
         # Refresh post-batch snapshot from whichever window is now active on screen
         post_snapshot = current_snapshot
-        if not self.policy.is_killed:
+        if not skip_post_snapshot and not self.policy.is_killed and not self.policy.is_paused:
             final_win = self._foreground_fn()
             if final_win is not None and self.policy.check_window_sensitivity(final_win).allowed:
                 try:

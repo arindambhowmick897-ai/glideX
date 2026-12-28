@@ -854,7 +854,7 @@ class GlideFloatingBar(QWidget):
 
                 msg = wt.MSG.from_address(int(message))
                 if msg.message == 0x0312 and int(msg.wParam) == self._global_hotkey_id:
-                    self.trigger_emergency_stop()
+                    self.trigger_pause_redirect()
                     return True, 0
             except Exception:
                 pass
@@ -922,6 +922,18 @@ class GlideFloatingBar(QWidget):
         self._teach_index = 0
         self.hide_reply()
 
+    def trigger_pause_redirect(self, message: str = "") -> None:
+        """Pause active execution mid-step and pop open the orb so user can type a redirect."""
+        self.policy.trigger_pause("User pressed Ctrl+Alt+Esc")
+        self.set_executing(False)
+        self.expand()
+        self.show_reply(
+            message
+            or "Paused (Ctrl+Alt+Esc) — type a new instruction to redirect, or click × to stop."
+        )
+        if self.ipc_client is not None:
+            self.ipc_client.send({"type": "pause_redirect", "reason": "Ctrl+Alt+Esc"})
+
     def trigger_emergency_stop(self) -> None:
         self.policy.trigger_kill_switch("User stopped Glide")
         self.attached_window = None
@@ -959,6 +971,15 @@ class GlideFloatingBar(QWidget):
             self.set_executing(False)
             self.confirm_row.show()
             self.show_reply(str(msg.get("detail") or "Confirm restricted action?"), keep_teach_nav=False)
+        elif mtype == "paused_for_redirect":
+            self.set_executing(False)
+            self.expand()
+            self.show_reply(
+                str(
+                    msg.get("message")
+                    or "Paused (Ctrl+Alt+Esc) — type a new instruction to redirect, or click × to stop."
+                )
+            )
         elif mtype == "show_reply":
             self.set_executing(False)
             text = str(msg.get("message") or "")
@@ -1000,7 +1021,7 @@ class GlideFloatingBar(QWidget):
             and (mods & Qt.KeyboardModifier.ControlModifier)
             and (mods & Qt.KeyboardModifier.AltModifier)
         ):
-            self.trigger_emergency_stop()
+            self.trigger_pause_redirect()
             return
         if event.key() == Qt.Key.Key_Escape and not self._is_collapsed:
             self.collapse(executing=False)

@@ -226,3 +226,154 @@ def test_72_batch_executor_uses_live_screen_monitor_for_ui_changed() -> None:
     assert res.success is True
     assert mon.called is True
     assert res.outcomes[0].diff_score == 0.12
+
+
+def test_continuous_task_lock_persists_across_batches_and_releases(monkeypatch):
+    """Task-level lock must stay held between batches (thinking gaps) and unlock on release."""
+    from glide_mcp.executor import input_lock as il
+
+    # Avoid installing real Win32 hooks during unit tests
+    monkeypatch.setattr(il, "IS_WINDOWS", False)
+    locker = il.UserInputLocker(enabled=True, max_lock_seconds=30.0)
+    assert not locker.is_task_locked
+
+    locker.acquire_task_lock(timeout_seconds=20.0)
+    assert locker.is_task_locked
+    first_deadline = locker._deadline
+
+    # Entering and exiting a batch's locked() context must NOT release the task lock
+    with locker.locked():
+        assert locker.is_task_locked
+    assert locker.is_task_locked
+
+    # Heartbeat extends rolling deadline
+    locker.heartbeat(extend_seconds=45.0)
+    assert locker._deadline >= first_deadline
+
+    # Explicit release unlocks immediately
+    locker.release_task_lock()
+    assert not locker.is_task_locked
+    assert not locker.is_locked
+
+
+def test_controller_task_lock_lifecycle_and_unlock_on_reply(monkeypatch):
+    """GlideSessionController holds continuous task lock across batches until send_bar_reply/end_session."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.executor import input_lock as il
+    from glide_mcp.server import GlideSessionController
+
+    monkeypatch.setattr(il, "IS_WINDOWS", False)
+    win = WindowInfo(hwnd=77, title="Excel", process_name="EXCEL.EXE", rect=BoundingBox(left=0, top=0, right=800, bottom=600))
+    snap = UISnapshot(window=win, elements=[])
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    cfg = GlideConfig(auto_launch_bar=False, auto_start_ollama=False)
+    ctrl = GlideSessionController(
+        config=cfg,
+        driver=_MockDriver(),
+        foreground_fn=lambda: win,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        snapshot_fn=lambda _w: snap,
+    )
+    # Enable locker even with mock driver for this unit test
+    ctrl.input_locker.enabled = True
+
+    ctrl.start_session(mode="act", goal="Test continuous lock")
+    try:
+        ctrl.run_action_batch([{"action": "wait", "wait_ms": 0}])
+        # Still locked during thinking gap after batch 1!
+        assert ctrl.input_locker.is_task_locked is True
+
+        # Second batch keeps it locked
+        ctrl.run_action_batch([{"action": "wait", "wait_ms": 0}])
+        assert ctrl.input_locker.is_task_locked is True
+
+        # Finishing task via send_bar_reply releases lock
+        ctrl.send_bar_reply("Done!")
+        assert ctrl.input_locker.is_task_locked is False
+    finally:
+        ctrl.end_session()
+        assert ctrl.input_locker.is_task_locked is False
+
+
+def test_pause_and_redirect_mid_task_and_skip_post_snapshot(monkeypatch):
+    """Ctrl+Alt+Esc pauses mid-task, unlocks input, keeps session alive, and resumes on new prompt."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.executor import input_lock as il
+    from glide_mcp.server import GlideSessionController
+
+    monkeypatch.setattr(il, "IS_WINDOWS", False)
+    win = WindowInfo(hwnd=88, title="Word", process_name="WINWORD.EXE", rect=BoundingBox(left=0, top=0, right=800, bottom=600))
+    snap = UISnapshot(window=win, elements=[])
+    snap_calls = {"count": 0}
+
+    def _counting_snap(_w):
+        snap_calls["count"] += 1
+        return snap
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    cfg = GlideConfig(auto_launch_bar=False, auto_start_ollama=False)
+    ctrl = GlideSessionController(
+        config=cfg,
+        driver=_MockDriver(),
+        foreground_fn=lambda: win,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        snapshot_fn=_counting_snap,
+    )
+    ctrl.input_locker.enabled = True
+    ctrl.start_session(mode="act", goal="Write summary", include_initial_state=False)
+    try:
+        # 1. skip_post_snapshot=True must skip the post-batch UIA crawl
+        before_snaps = snap_calls["count"]
+        res = ctrl.run_action_batch(
+            [{"action": "type_text", "text": "Hello", "wait_ms": 0}],
+            skip_post_snapshot=True,
+        )
+        assert res["success"] is True
+        assert snap_calls["count"] == before_snaps
+        assert ctrl.input_locker.is_task_locked is True
+
+        # 2. Pressing Ctrl+Alt+Esc pauses mid-task, unlocks input, and keeps session alive
+        ctrl._on_pause_shortcut("Ctrl+Alt+Esc")
+        assert ctrl.policy.is_paused is True
+        assert ctrl.policy.is_killed is False
+        assert ctrl.is_active is True
+        assert ctrl.input_locker.is_task_locked is False
+
+        # 3. Any further batch while paused is cleanly blocked
+        blocked = ctrl.run_action_batch([{"action": "type_text", "text": "Should not type", "wait_ms": 0}])
+        assert blocked["success"] is False
+        assert "paused" in (blocked["aborted_reason"] or "").lower()
+
+        # 4. Typing a new redirect instruction in the orb clears pause and resumes immediately
+        ctrl._on_bar_event({"type": "user_prompt", "text": "Change topic to robotics", "_enqueued_for_agent": True})
+        assert ctrl.policy.is_paused is False
+        resumed = ctrl.run_action_batch(
+            [{"action": "type_text", "text": "Robotics", "wait_ms": 0}],
+            skip_post_snapshot=True,
+        )
+        assert resumed["success"] is True
+    finally:
+        ctrl.end_session()
+
+

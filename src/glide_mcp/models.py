@@ -124,7 +124,7 @@ class ActionStep(BaseModel):
     text: str | None = None
     keys: list[str] | None = None
     scroll_delta: int | None = None
-    wait_ms: int = Field(default=60, ge=0, le=10000)
+    wait_ms: int = Field(default=20, ge=0, le=10000)
     checkpoint: CheckpointType = CheckpointType.NONE
     checkpoint_value: str | None = None
     allow_destructive: bool = False

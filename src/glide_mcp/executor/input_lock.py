@@ -106,19 +106,29 @@ if IS_WINDOWS:
 
 
 class UserInputLocker:
-    """Locks physical user mouse & keyboard during batch execution while keeping Ctrl+Alt+Esc live."""
+    """Locks physical user mouse & keyboard during active tasks while keeping Ctrl+Alt+Esc live.
+
+    Supports two scopes:
+    - Batch scope (`with locker.locked():`): locks for one `run_action_batch` and releases.
+    - Continuous task scope (`acquire_task_lock()` ... `release_task_lock()`): keeps physical
+      input locked across multiple batches AND the thinking gaps between them, automatically
+      extending its rolling watchdog on `heartbeat()` and ALWAYS releasing on `Ctrl+Alt+Esc`,
+      `release_task_lock()`, or watchdog timeout if the agent stalls.
+    """
 
     def __init__(
         self,
         enabled: bool = True,
-        max_lock_seconds: float = 25.0,
+        max_lock_seconds: float = 45.0,
         on_emergency_revoke: Callable[[str], None] | None = None,
     ) -> None:
         self.enabled = enabled
-        self.max_lock_seconds = max(1.0, min(max_lock_seconds, 60.0))
+        self.max_lock_seconds = max(1.0, min(max_lock_seconds, 120.0))
         self._on_emergency_revoke = on_emergency_revoke
         self._lock = threading.Lock()
         self._active = False
+        self._task_locked = False
+        self._deadline: float = 0.0
         self._thread: threading.Thread | None = None
         self._thread_id: int = 0
         self._ready_evt = threading.Event()
@@ -129,6 +139,11 @@ class UserInputLocker:
     def is_locked(self) -> bool:
         with self._lock:
             return self._active
+
+    @property
+    def is_task_locked(self) -> bool:
+        with self._lock:
+            return self._task_locked
 
     def _run_hook_loop(self) -> None:
         if not IS_WINDOWS:
@@ -160,7 +175,9 @@ class UserInputLocker:
 
                 block, revoke = should_block_keyboard_event(vk, flags, ctrl_now, alt_now)
                 if revoke:
-                    # Emergency revoke: post WM_QUIT to unhook immediately and notify policy!
+                    # Emergency revoke: clear task lock, post WM_QUIT to unhook immediately, and notify policy!
+                    with self._lock:
+                        self._task_locked = False
                     _user32.PostThreadMessageW(self._thread_id, _WM_QUIT, 0, 0)
                     if self._on_emergency_revoke is not None:
                         threading.Thread(
@@ -189,16 +206,22 @@ class UserInputLocker:
             ms_hook = _user32.SetWindowsHookExW(_WH_MOUSE_LL, ms_cb, None, 0)
             self._ready_evt.set()
 
-            # Watchdog timer guarantees hooks are ALWAYS removed even if caller stalls
-            timer_id = _user32.SetTimer(None, 0, int(self.max_lock_seconds * 1000), None)
+            # 1-second rolling watchdog tick guarantees hooks are ALWAYS removed if agent stalls
+            timer_id = _user32.SetTimer(None, 0, 1000, None)
             msg = wt.MSG()
-            deadline = time.monotonic() + self.max_lock_seconds
-            while time.monotonic() < deadline:
+            while True:
+                with self._lock:
+                    deadline = self._deadline
+                if time.monotonic() >= deadline:
+                    break
                 ret = _user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
                 if ret <= 0:  # WM_QUIT (0) or error (-1)
                     break
-                if msg.message == 0x0113:  # WM_TIMER watchdog fired
-                    break
+                if msg.message == 0x0113:  # WM_TIMER watchdog tick
+                    with self._lock:
+                        if time.monotonic() >= self._deadline:
+                            break
+                    continue
                 _user32.TranslateMessage(ctypes.byref(msg))
                 _user32.DispatchMessageW(ctypes.byref(msg))
             if timer_id:
@@ -210,12 +233,15 @@ class UserInputLocker:
                 _user32.UnhookWindowsHookEx(ms_hook)
             with self._lock:
                 self._active = False
+                self._task_locked = False
                 self._thread_id = 0
 
-    def acquire(self) -> None:
+    def acquire(self, timeout_seconds: float | None = None) -> None:
         if not self.enabled or not IS_WINDOWS:
             return
+        ttl = max(1.0, min(timeout_seconds or self.max_lock_seconds, 120.0))
         with self._lock:
+            self._deadline = max(self._deadline, time.monotonic() + ttl)
             if self._active:
                 return
             self._active = True
@@ -224,11 +250,43 @@ class UserInputLocker:
             self._thread.start()
         self._ready_evt.wait(timeout=0.5)
 
+    def acquire_task_lock(self, timeout_seconds: float | None = None) -> None:
+        """Hold continuous input lock across multiple batches & thinking gaps until released."""
+        if not self.enabled:
+            return
+        ttl = max(1.0, min(timeout_seconds or self.max_lock_seconds, 120.0))
+        with self._lock:
+            self._task_locked = True
+            self._deadline = max(self._deadline, time.monotonic() + ttl)
+        self.acquire(timeout_seconds=ttl)
+
+    def heartbeat(self, extend_seconds: float | None = None) -> None:
+        """Extend the rolling watchdog while a multi-batch task is actively progressing."""
+        if not self.enabled:
+            return
+        ttl = max(1.0, min(extend_seconds or self.max_lock_seconds, 120.0))
+        reacquire = False
+        with self._lock:
+            if not self._task_locked:
+                return
+            self._deadline = max(self._deadline, time.monotonic() + ttl)
+            if not self._active:
+                reacquire = True
+        if reacquire:
+            self.acquire(timeout_seconds=ttl)
+
+    def release_task_lock(self) -> None:
+        """Release the continuous task lock and restore physical user mouse & keyboard."""
+        with self._lock:
+            self._task_locked = False
+        self.release()
+
     def release(self) -> None:
         with self._lock:
             tid = self._thread_id
             t = self._thread
             self._active = False
+            self._deadline = 0.0
         if IS_WINDOWS and tid:
             try:
                 _user32.PostThreadMessageW(tid, _WM_QUIT, 0, 0)
@@ -239,6 +297,10 @@ class UserInputLocker:
 
     @contextmanager
     def locked(self) -> Iterator[None]:
+        if self.is_task_locked:
+            self.heartbeat()
+            yield
+            return
         self.acquire()
         try:
             yield

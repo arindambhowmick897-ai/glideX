@@ -30,6 +30,7 @@ from glide_mcp.config import GlideConfig
 from glide_mcp.executor.actions import InputDriver, Win32InputDriver
 from glide_mcp.executor.batch import BatchExecutor
 from glide_mcp.executor.direct_agent import DirectOnScreenAgent
+from glide_mcp.executor.input_lock import UserInputLocker
 from glide_mcp.ipc import LocalIPCServer
 from glide_mcp.memory.local_llm import LocalLLMBackend, OllamaBackend
 from glide_mcp.memory.skill_cache import LocalSkillCache
@@ -97,14 +98,25 @@ class GlideSessionController:
         self._custom_llm_injected = llm_backend is not None
 
         self.screen_monitor = LiveScreenMonitor(fps=8.0)
+        resolved_driver = driver or Win32InputDriver()
+        should_lock = (
+            self.config.lock_user_input_during_batch
+            and isinstance(resolved_driver, Win32InputDriver)
+        )
+        self.input_locker = UserInputLocker(
+            enabled=should_lock,
+            max_lock_seconds=self.config.task_lock_watchdog_seconds,
+            on_emergency_revoke=self._on_pause_shortcut,
+        )
         self.executor = BatchExecutor(
             policy=self.policy,
             config=self.config,
-            driver=driver or Win32InputDriver(),
+            driver=resolved_driver,
             snapshot_fn=self._capture_snapshot_internal,
             foreground_fn=self._resolve_active_window,
             hittest_fn=hittest_fn,
             screen_monitor=self.screen_monitor,
+            input_locker=self.input_locker,
         )
         self.skill_cache = skill_cache or LocalSkillCache()
         self.direct_agent = DirectOnScreenAgent(
@@ -238,11 +250,27 @@ class GlideSessionController:
         finally:
             self.ipc.broadcast({"type": "task_state", "running": False})
 
+    def _on_pause_shortcut(self, reason: str = "Paused by user (Ctrl+Alt+Esc)") -> None:
+        """Instant Pause & Redirect: halt current batch mid-step, unlock mouse/keyboard,
+        and pop open the bottom-right orb so the user can type a correction without reconnecting."""
+        self.policy.trigger_pause(reason)
+        self.input_locker.release_task_lock()
+        self.memory.record_step(f"Paused for redirect: {reason}")
+        self.ipc.broadcast({"type": "task_state", "running": False})
+        self.ipc.broadcast(
+            {
+                "type": "paused_for_redirect",
+                "message": "Paused (Ctrl+Alt+Esc) — type a new instruction to redirect, or click × to stop.",
+            }
+        )
+
     def _on_bar_event(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "user_prompt":
             text = str(msg.get("text") or "").strip()
             if text:
+                if self.policy.is_paused:
+                    self.policy.resume_from_pause()
                 self.memory.set_prompt(text)
                 # Only run DirectOnScreenAgent when IPC did NOT enqueue for a waiting MCP agent
                 if not msg.get("_enqueued_for_agent") and self._session_active:
@@ -283,8 +311,12 @@ class GlideSessionController:
                 self.memory.record_step(f"Switched mode to {new_mode.value.upper()}")
             except ValueError:
                 pass
+        elif mtype == "pause_redirect":
+            reason = str(msg.get("reason") or "Paused by user (Ctrl+Alt+Esc)")
+            self._on_pause_shortcut(reason)
         elif mtype == "kill_switch":
             reason = str(msg.get("reason") or "Floating bar kill switch")
+            self.input_locker.release_task_lock()
             self.policy.trigger_kill_switch(reason)
             self.memory.record_step(f"Emergency stop: {reason}")
             self._last_snapshot = None
@@ -409,7 +441,8 @@ class GlideSessionController:
         }
 
     def end_session(self) -> dict[str, Any]:
-        """Stop session, clear state, and close the Floating Bar."""
+        """Stop session, clear state, unlock input, and close the Floating Bar."""
+        self.input_locker.release_task_lock()
         self.policy.revoke_window()
         self._session_active = False
         self._last_snapshot = None
@@ -489,7 +522,8 @@ class GlideSessionController:
         }
 
     def revoke_window(self) -> dict[str, Any]:
-        """Clear focused window preference and any restricted window confirmations."""
+        """Clear focused window preference, unlock input, and clear restricted confirmations."""
+        self.input_locker.release_task_lock()
         self.policy.revoke_window()
         self.memory.set_window(None)
         self._last_snapshot = None
@@ -582,6 +616,9 @@ class GlideSessionController:
         Returns `disconnected=True` ONLY when the user explicitly types disconnect/stop/exit
         or closes/stops the orb. On normal timeout while still active, call again to stay connected.
         """
+        # Always unlock user mouse/keyboard while waiting for the user to type in the orb
+        self.input_locker.release_task_lock()
+        self.ipc.broadcast({"type": "task_state", "running": False})
         if not self._session_active or self.policy.is_killed:
             return {
                 "received": False,
@@ -614,7 +651,13 @@ class GlideSessionController:
                 "reason": "User requested disconnect — glideX session ended cleanly.",
             }
 
+        if self.policy.is_paused:
+            self.policy.resume_from_pause()
         self.memory.set_prompt(prompt)
+        # In ACT mode, lock physical user input immediately as the new task begins
+        if self.policy.mode == SessionMode.ACT:
+            self.input_locker.acquire_task_lock()
+            self.ipc.broadcast({"type": "task_state", "running": True})
         state = self.get_session_state(include_ui_tree=True)
         return {
             "received": True,
@@ -629,6 +672,8 @@ class GlideSessionController:
         reply_message: str = "",
     ) -> dict[str, Any]:
         """Display clean step-by-step Teach Mode guidance inside the Floating Bar card (no messy boxes over window)."""
+        if self.input_locker.is_task_locked:
+            self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
         perm = self.policy.check_perception_allowed(target_window=target_win)
         if not perm.allowed:
@@ -670,7 +715,9 @@ class GlideSessionController:
         return {"cleared": True}
 
     def send_bar_reply(self, message: str) -> dict[str, Any]:
-        """Display a concise reply/status card directly beneath the Floating Bar."""
+        """Display a concise reply/status card directly beneath the Floating Bar and release task input lock."""
+        self.input_locker.release_task_lock()
+        self.ipc.broadcast({"type": "task_state", "running": False})
         self.ipc.broadcast({"type": "show_reply", "message": message})
         self.memory.record_step(f"Replied on bar: {message[:80]}")
         return {"sent": True}
@@ -680,18 +727,30 @@ class GlideSessionController:
         actions: list[dict[str, Any]],
         stop_on_failure: bool = True,
         save_as_skill: str = "",
+        skip_post_snapshot: bool = False,
     ) -> dict[str, Any]:
-        """Execute 1-15 real-time visible mouse/keyboard actions across the entire screen (ACT mode).
-        Optionally caches replayable macros locally (zero API) for instant future execution."""
+        """Execute 1-50 real-time visible mouse/keyboard actions across the entire screen (ACT mode).
+        Holds continuous physical input lock across multi-batch tasks until `send_bar_reply()`,
+        `wait_for_bar_prompt()`, `end_session()`, `Ctrl+Alt+Esc` (Pause & Redirect), or watchdog."""
         parsed_steps = [ActionStep(**a) for a in actions]
+        if self.policy.mode == SessionMode.ACT and not self.policy.is_killed and not self.policy.is_paused:
+            self.input_locker.acquire_task_lock()
         self.ipc.broadcast({"type": "task_state", "running": True})
-        try:
-            result, post_snap = self.executor.run_batch(
-                steps=parsed_steps,
-                initial_snapshot=self._last_snapshot,
-                stop_on_failure=stop_on_failure,
+        result, post_snap = self.executor.run_batch(
+            steps=parsed_steps,
+            initial_snapshot=self._last_snapshot,
+            stop_on_failure=stop_on_failure,
+            skip_post_snapshot=skip_post_snapshot,
+        )
+        # If batch was paused (Ctrl+Alt+Esc) or blocked on confirmation/kill-switch, unlock immediately!
+        if self.policy.is_killed or self.policy.is_paused or (
+            result.aborted_reason
+            and any(
+                kw in result.aborted_reason.lower()
+                for kw in ("restricted", "confirm", "revoke", "kill", "emergency", "blocked", "paused")
             )
-        finally:
+        ):
+            self.input_locker.release_task_lock()
             self.ipc.broadcast({"type": "task_state", "running": False})
         if post_snap is not None:
             self._last_snapshot = post_snap
@@ -713,6 +772,8 @@ class GlideSessionController:
     ) -> dict[str, Any]:
         """Hybrid on-demand compressed JPEG screenshot (ONLY call when UIA is sparse, visual
         verification is needed, or a pre-click occlusion/popup aborted a batch)."""
+        if self.input_locker.is_task_locked:
+            self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
         perm = self.policy.check_perception_allowed(target_window=target_win)
         if not perm.allowed:
@@ -750,6 +811,8 @@ class GlideSessionController:
     ) -> dict[str, Any]:
         """Run fast local GPU vision analysis (qwen2.5vl:3b / moondream / gemma3:4b) returning
         compact text (0 cloud vision tokens). Auto-disabled on CPU-only PCs."""
+        if self.input_locker.is_task_locked:
+            self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
         perm = self.policy.check_perception_allowed(target_window=target_win)
         if not perm.allowed:
@@ -775,6 +838,8 @@ class GlideSessionController:
         max_width: int = 1024,
     ) -> dict[str, Any]:
         """Use local GPU VLM to locate a visual icon/button on canvas/non-UIA apps and return (x, y)."""
+        if self.input_locker.is_task_locked:
+            self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
         perm = self.policy.check_perception_allowed(target_window=target_win)
         if not perm.allowed:
@@ -925,14 +990,19 @@ def run_action_batch(
     actions: list[dict[str, Any]],
     stop_on_failure: bool = True,
     save_as_skill: str = "",
+    skip_post_snapshot: bool = False,
 ) -> dict[str, Any]:
-    """Execute 1-15 real-time visible mouse & keyboard actions anywhere on screen (ACT mode).
+    """Execute 1-50 real-time visible mouse & keyboard actions anywhere on screen (ACT mode).
+    Always use real visible typing (`type_text`, NOT silent background scripts) so the user can
+    watch and press Ctrl+Alt+Esc anytime to pause & redirect mid-task. Set skip_post_snapshot=True
+    on intermediate batches when you already know the next step to shave ~200-700ms per batch.
     Actions: move, click, double_click, right_click, type_text, hotkey (e.g. ['win'], ['enter'],
-    ['ctrl','l']), scroll, focus, wait. Use checkpoint='window_changed' after pressing Enter to
-    launch an app for instant event-driven waiting. Optionally pass save_as_skill='...' to cache
-    the verified macro locally for instant 0-LLM replay."""
+    ['ctrl','l']), scroll, focus, wait. Optionally pass save_as_skill='...' to cache macros."""
     return _controller.run_action_batch(
-        actions=actions, stop_on_failure=stop_on_failure, save_as_skill=save_as_skill
+        actions=actions,
+        stop_on_failure=stop_on_failure,
+        save_as_skill=save_as_skill,
+        skip_post_snapshot=skip_post_snapshot,
     )
 
 
