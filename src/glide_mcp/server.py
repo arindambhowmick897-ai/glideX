@@ -45,7 +45,7 @@ from glide_mcp.models import (
 )
 from glide_mcp.perception.hittest import HitTestResult
 from glide_mcp.perception.local_vision import LocalVisionAnalyzer
-from glide_mcp.perception.ocr import extract_ocr_elements
+from glide_mcp.perception.ocr import extract_ocr_elements, is_ocr_available
 from glide_mcp.perception.screen import (
     LiveScreenMonitor,
     capture_compact_jpeg_base64,
@@ -154,7 +154,7 @@ class GlideSessionController:
 
     def _poll_window_watcher_once(self) -> bool:
         """Detect active app or browser-tab changes and auto-read UIA (skipping Banking/WhatsApp)."""
-        if not self._session_active or self.policy.is_killed:
+        if not self._session_active or self.policy.is_killed or self.input_locker.is_task_locked:
             return False
         win = self._resolve_active_window()
         if win is None:
@@ -223,7 +223,7 @@ class GlideSessionController:
             max_depth=self.config.max_uia_depth,
             max_elements=self.config.max_ui_elements,
         )
-        if len(snap.elements) < 3:
+        if len(snap.elements) < 3 and is_ocr_available():
             try:
                 img, cap_ms = capture_window_region(window.rect)
                 ocr_els, ocr_ms = extract_ocr_elements(
@@ -760,9 +760,20 @@ class GlideSessionController:
             self.skill_cache.save_skill(save_as_skill, parsed_steps)
 
         self.memory.record_batch_result(result)
-        summary = self.memory.build_summary()
+        # Never spawn CPU Ollama summarization during active batches (avoids typing stutter)
+        summary = self.memory.build_summary(allow_llm_refresh=False)
         result.rolling_summary = summary.summary_text
-        return result.model_dump()
+        payload = result.model_dump()
+        # Compact repetitive OK outcomes so 50-step batches don't bloat LLM context (~95% fewer tokens)
+        if result.success:
+            payload["outcomes"] = [
+                o
+                for o in payload["outcomes"]
+                if o.get("status") != "ok"
+                or o.get("diff_score") is not None
+                or "Auto-relocated" in (o.get("detail") or "")
+            ]
+        return payload
 
     def capture_screen(
         self,
@@ -994,8 +1005,11 @@ def run_action_batch(
 ) -> dict[str, Any]:
     """Execute 1-50 real-time visible mouse & keyboard actions anywhere on screen (ACT mode).
     Always use real visible typing (`type_text`, NOT silent background scripts) so the user can
-    watch and press Ctrl+Alt+Esc anytime to pause & redirect mid-task. Set skip_post_snapshot=True
-    on intermediate batches when you already know the next step to shave ~200-700ms per batch.
+    watch and press Ctrl+Alt+Esc anytime to pause & redirect mid-task.
+    `type_text` supports `\\t` (Tab), `\\n` (Enter), and inline key tokens like `{tab}`, `{enter}`,
+    `{f2}`, `{ctrl+b}`, `{alt+f1}` — pack full table rows or formatted lines into 1 `type_text`
+    step instead of splitting every cell/key into separate JSON objects!
+    Set skip_post_snapshot=True on intermediate batches to shave ~200-700ms per batch.
     Actions: move, click, double_click, right_click, type_text, hotkey (e.g. ['win'], ['enter'],
     ['ctrl','l']), scroll, focus, wait. Optionally pass save_as_skill='...' to cache macros."""
     return _controller.run_action_batch(

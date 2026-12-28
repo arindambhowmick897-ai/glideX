@@ -48,9 +48,11 @@ class OllamaBackend:
             "model": self.model,
             "prompt": prompt,
             "stream": False,
+            "keep_alive": "5m",
             "options": {
                 "num_predict": max_tokens,
                 "temperature": 0.1,
+                "num_thread": 2,
             },
         }
         if format_json:

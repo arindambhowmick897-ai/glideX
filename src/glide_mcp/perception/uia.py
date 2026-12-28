@@ -274,7 +274,9 @@ def extract_uia_snapshot(
                 cap = min(total, max_elements * 6)
 
                 for i in range(cap):
-                    if i % 32 == 0 and time.perf_counter() > deadline:
+                    # Even if FindAllBuildCache itself took >max_ms (e.g. heavy Excel/Word),
+                    # still inspect at least `max_elements` items instead of returning 0!
+                    if i >= max_elements and i % 32 == 0 and time.perf_counter() > deadline:
                         break
                     try:
                         item = arr.GetElement(i)
@@ -287,11 +289,12 @@ def extract_uia_snapshot(
                             continue
 
                         val: str | None = None
-                        if ctype_id in (50004, 50003, 50030):
+                        # Skip DocumentControl (50030) Value so Word/Chrome never copy megabytes of text!
+                        if ctype_id in (50004, 50003):
                             try:
                                 raw_v = item.GetCachedPropertyValue(30045)
                                 if isinstance(raw_v, str) and raw_v:
-                                    val = raw_v
+                                    val = raw_v[:120]
                             except Exception:
                                 val = None
 

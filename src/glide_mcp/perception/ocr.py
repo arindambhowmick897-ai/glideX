@@ -16,6 +16,25 @@ from PIL import Image
 
 from glide_mcp.models import BoundingBox, UIElement, WindowInfo
 
+_WINSDK_AVAILABLE: bool | None = None
+
+
+def is_ocr_available() -> bool:
+    """Return True only when Windows WinRT `winsdk` OCR is importable (cached once)."""
+    global _WINSDK_AVAILABLE
+    if _WINSDK_AVAILABLE is not None:
+        return _WINSDK_AVAILABLE
+    if sys.platform != "win32":
+        _WINSDK_AVAILABLE = False
+        return False
+    try:
+        import winsdk.windows.media.ocr  # noqa: F401
+
+        _WINSDK_AVAILABLE = True
+    except Exception:
+        _WINSDK_AVAILABLE = False
+    return _WINSDK_AVAILABLE
+
 
 async def _run_winrt_ocr_async(png_bytes: bytes) -> list[dict[str, Any]]:
     """Run Windows native WinRT OcrEngine over PNG bytes."""
@@ -66,7 +85,7 @@ def extract_ocr_elements(
 ) -> tuple[list[UIElement], float]:
     """Extract text UIElements with global screen coords from a window-cropped image."""
     t0 = time.perf_counter()
-    if sys.platform != "win32":
+    if not is_ocr_available():
         return [], 0.0
 
     buf = io.BytesIO()

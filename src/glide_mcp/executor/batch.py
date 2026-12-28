@@ -192,7 +192,12 @@ class BatchExecutor:
 
         # Lock physical user mouse & keyboard for the duration of the batch so accidental
         # bumps never hamper execution — while Ctrl+Alt+Esc always triggers instant revoke!
-        with self._input_locker.locked():
+        if self._screen_monitor is not None and hasattr(self._screen_monitor, "set_active"):
+            self._screen_monitor.set_active(True)
+        last_live_win: WindowInfo | None = None
+        prev_was_typing = False
+        try:
+          with self._input_locker.locked():
             for idx, step in enumerate(steps):
                 t_step = time.perf_counter()
                 el, xy, resolve_err = self._resolve_target(step, element_map)
@@ -212,7 +217,12 @@ class BatchExecutor:
                         break
                     continue
 
-                live_win = self._foreground_fn()
+                if prev_was_typing and step.action == ActionType.TYPE_TEXT and last_live_win is not None:
+                    live_win = last_live_win
+                else:
+                    live_win = self._foreground_fn()
+                    last_live_win = live_win
+                prev_was_typing = step.action == ActionType.TYPE_TEXT
                 cursor_xy = self._cursor_fn()
                 decision = self.policy.check_action_allowed(
                     step=step,
@@ -286,7 +296,13 @@ class BatchExecutor:
                     elif step.action == ActionType.RIGHT_CLICK and xy:
                         self.driver.right_click(xy[0], xy[1])
                     elif step.action == ActionType.TYPE_TEXT:
-                        self.driver.type_text(step.text or "")
+                        if isinstance(self.driver, Win32InputDriver):
+                            self.driver.type_text(
+                                step.text or "",
+                                should_abort=lambda: self.policy.is_killed or self.policy.is_paused,
+                            )
+                        else:
+                            self.driver.type_text(step.text or "")
                     elif step.action == ActionType.HOTKEY:
                         self.driver.hotkey(step.keys or [])
                     elif step.action == ActionType.SCROLL and xy:
@@ -419,6 +435,9 @@ class BatchExecutor:
                 if not checkpoint_ok and stop_on_failure:
                     aborted_reason = checkpoint_detail
                     break
+        finally:
+            if self._screen_monitor is not None and hasattr(self._screen_monitor, "set_active"):
+                self._screen_monitor.set_active(False)
 
         # Refresh post-batch snapshot from whichever window is now active on screen
         post_snapshot = current_snapshot

@@ -126,27 +126,50 @@ class RollingStateMemory:
             )
 
     def _build_deterministic_summary(self) -> str:
+        goal_clean = (self.goal or "Ready for user command").strip()
+        if len(goal_clean) > 140:
+            goal_clean = goal_clean[:137].rstrip() + "..."
         lines = [
             f"MODE: {self.mode.value.upper()} | WINDOW: {self.attached_window or 'DESKTOP'}",
-            f"GOAL: {self.goal or 'Ready for user command'}",
+            f"GOAL: {goal_clean}",
         ]
+        # Avoid repeating the exact same prompt twice under both GOAL and USER_PROMPT
         if self.pending_prompt:
-            lines.append(f"USER_PROMPT: {self.pending_prompt}")
+            prompt_clean = self.pending_prompt.strip()
+            if prompt_clean != (self.goal or "").strip():
+                if len(prompt_clean) > 140:
+                    prompt_clean = prompt_clean[:137].rstrip() + "..."
+                lines.append(f"USER_PROMPT: {prompt_clean}")
         if self.completed_steps:
             recent = self.completed_steps[-6:]
             lines.append("RECENT_STEPS: " + " -> ".join(recent))
         lines.append(f"CURRENT_STATE: {self.last_observation}")
         return "\n".join(lines)
 
+    @staticmethod
+    def _is_clean_llm_summary(text: str | None, source_len: int) -> bool:
+        """Reject malformed, code-fenced, or mid-token truncated tiny-LLM summaries."""
+        if not text:
+            return False
+        s = text.strip()
+        if not s or "```" in s:
+            return False
+        if len(s) > source_len * 2 + 120:
+            return False
+        if s.endswith(("(", "[", "{", ":", ",", "-")):
+            return False
+        return True
+
     def _refresh_llm_background(self, det_text: str, step_count: int, max_tokens: int) -> None:
         try:
             llm_prompt = (
-                "Compress this desktop session state into 3-5 short plain-text lines preserving "
-                "MODE, WINDOW, GOAL, completed progress, and CURRENT_STATE. Do not invent facts.\n\n"
+                "Compress this desktop session state into 3-5 short plain-text lines (no markdown "
+                "or code fences) preserving MODE, WINDOW, GOAL, completed progress, and CURRENT_STATE. "
+                "Do not invent facts.\n\n"
                 f"{det_text}\n\nCompact summary:"
             )
             out = self.llm.summarize(llm_prompt, max_tokens=min(max_tokens, 160))
-            if out and len(out) <= len(det_text) * 2 + 120:
+            if self._is_clean_llm_summary(out, len(det_text)):
                 with self._lock:
                     self._cached_llm_summary = out
                     self._cached_llm_source_len = step_count
@@ -154,12 +177,13 @@ class RollingStateMemory:
             with self._lock:
                 self._llm_busy = False
 
-    def build_summary(self, max_tokens: int = 220) -> RollingSummary:
+    def build_summary(self, max_tokens: int = 220, allow_llm_refresh: bool = True) -> RollingSummary:
         """Build a compact rolling state summary.
 
         In `async_llm=True` mode (used by the live MCP server), returns in <0.1ms
-        without blocking on CPU Ollama, while refreshing the Ollama summary in the
-        background once history grows.
+        without blocking on CPU Ollama, and only refreshes the Ollama summary in the
+        background when idle (`allow_llm_refresh=True`) and history has grown (>=12 steps)
+        so Ollama never competes for CPU during live typing.
         """
         t0 = time.perf_counter()
         det_text = self._build_deterministic_summary()
@@ -173,7 +197,7 @@ class RollingStateMemory:
                     cached = self._cached_llm_summary
                     cached_len = self._cached_llm_source_len
                     busy = self._llm_busy
-                    if step_count >= 4 and step_count != cached_len and not busy:
+                    if allow_llm_refresh and step_count >= 12 and step_count != cached_len and not busy:
                         self._llm_busy = True
                         threading.Thread(
                             target=self._refresh_llm_background,
@@ -187,12 +211,14 @@ class RollingStateMemory:
                     backend_used = "deterministic(fast-path)"
             else:
                 llm_prompt = (
-                    "Compress this desktop session state into 3-5 short plain-text lines preserving "
-                    "MODE, WINDOW, GOAL, completed progress, and CURRENT_STATE. Do not invent facts.\n\n"
+                    "Compress this desktop session state into 3-5 short plain-text lines (no markdown "
+                    "or code fences) preserving MODE, WINDOW, GOAL, completed progress, and CURRENT_STATE. "
+                    "Do not invent facts.\n\n"
                     f"{det_text}\n\nCompact summary:"
                 )
                 llm_out = self.llm.summarize(llm_prompt, max_tokens=min(max_tokens, 180))
-                if llm_out and len(llm_out) <= len(det_text) * 2 + 120:
+                if self._is_clean_llm_summary(llm_out, len(det_text)):
+                    assert llm_out is not None
                     final_text = llm_out
                     backend_used = self.llm.name
                 else:

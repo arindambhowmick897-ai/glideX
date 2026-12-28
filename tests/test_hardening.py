@@ -424,4 +424,106 @@ def test_window_changed_ignores_transient_start_menu_and_waits_for_target():
     assert post_snap.window.process_name == "EXCEL.EXE"
 
 
+def test_parse_type_text_segments_tabs_tokens_and_literal_json():
+    """type_text parser maps \\t, \\r\\n, and {tab}/{f2}/{ctrl+b} while preserving literal JSON braces."""
+    from glide_mcp.executor.actions import parse_type_text_segments
+
+    segs = parse_type_text_segments("Rent\t18000\t=B2-C2\r\n")
+    assert segs == [
+        ("text", "Rent"),
+        ("hotkey", ["tab"]),
+        ("text", "18000"),
+        ("hotkey", ["tab"]),
+        ("text", "=B2-C2"),
+        ("hotkey", ["enter"]),
+    ]
+
+    segs2 = parse_type_text_segments("{f2}Report{ctrl+b}Bold{ctrl+b}{enter}")
+    assert segs2 == [
+        ("hotkey", ["f2"]),
+        ("text", "Report"),
+        ("hotkey", ["ctrl", "b"]),
+        ("text", "Bold"),
+        ("hotkey", ["ctrl", "b"]),
+        ("hotkey", ["enter"]),
+    ]
+
+    # Literal JSON / unknown braces stay untouched as plain text
+    segs3 = parse_type_text_segments('{"key": 123} {unknown}')
+    assert segs3 == [("text", '{"key": 123} {unknown}')]
+
+
+def test_summary_deduplication_and_clean_llm_guard():
+    """Rolling summary must not duplicate GOAL/USER_PROMPT and must reject fenced/truncated LLM output."""
+    from glide_mcp.memory.summary import RollingStateMemory
+
+    class _BadLLM:
+        name = "ollama:bad"
+        calls = 0
+
+        def summarize(self, prompt: str, max_tokens: int = 160):
+            self.calls += 1
+            return "```\nMODE: ACT\nRECENT: Captured (1"
+
+    bad = _BadLLM()
+    mem = RollingStateMemory(llm_backend=bad, async_llm=False)
+    mem.set_prompt("Create a Monthly Budget Excel workbook saved on Desktop")
+    s = mem.build_summary()
+    assert s.summary_text.count("Create a Monthly Budget") == 1
+    assert "USER_PROMPT:" not in s.summary_text
+    assert "```" not in s.summary_text
+    assert "fallback" in s.backend_used
+
+    # In async mode, allow_llm_refresh=False must NOT spawn background LLM during live typing
+    bad.calls = 0
+    mem_async = RollingStateMemory(llm_backend=bad, async_llm=True)
+    for i in range(15):
+        mem_async.record_step(f"Step {i}")
+    mem_async.build_summary(allow_llm_refresh=False)
+    assert bad.calls == 0
+
+
+def test_compact_batch_outcomes_on_success(monkeypatch):
+    """Successful run_action_batch compacts repetitive OK outcomes to save LLM context tokens."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.executor import input_lock as il
+    from glide_mcp.server import GlideSessionController
+
+    monkeypatch.setattr(il, "IS_WINDOWS", False)
+    win = WindowInfo(hwnd=99, title="Excel", process_name="EXCEL.EXE", rect=BoundingBox(left=0, top=0, right=800, bottom=600))
+    snap = UISnapshot(window=win, elements=[])
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    cfg = GlideConfig(auto_launch_bar=False, auto_start_ollama=False)
+    ctrl = GlideSessionController(
+        config=cfg,
+        driver=_MockDriver(),
+        foreground_fn=lambda: win,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        snapshot_fn=lambda _w: snap,
+    )
+    ctrl.start_session(mode="act", goal="Compact test", include_initial_state=False)
+    try:
+        res = ctrl.run_action_batch(
+            [{"action": "type_text", "text": f"Row{i}\t{i}\n", "wait_ms": 0} for i in range(8)],
+            skip_post_snapshot=True,
+        )
+        assert res["success"] is True
+        assert res["steps_executed"] == 8
+        assert res["outcomes"] == []
+    finally:
+        ctrl.end_session()
+
+
+
 

@@ -35,9 +35,15 @@ else:
     _kernel32 = None
 
 
+_PID_PROC_CACHE: dict[int, str] = {}
+
+
 def _get_process_name(pid: int) -> str:
     if not IS_WINDOWS or pid <= 0:
         return "unknown.exe"
+    cached = _PID_PROC_CACHE.get(pid)
+    if cached is not None:
+        return cached
     handle = _kernel32.OpenProcess(_PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
     if not handle:
         return "unknown.exe"
@@ -45,7 +51,11 @@ def _get_process_name(pid: int) -> str:
         buf_size = wt.DWORD(512)
         buf = ctypes.create_unicode_buffer(buf_size.value)
         if _kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(buf_size)):
-            return os.path.basename(buf.value)
+            name = os.path.basename(buf.value)
+            if len(_PID_PROC_CACHE) >= 256:
+                _PID_PROC_CACHE.clear()
+            _PID_PROC_CACHE[pid] = name
+            return name
         return "unknown.exe"
     finally:
         _kernel32.CloseHandle(handle)

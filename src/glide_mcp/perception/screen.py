@@ -95,8 +95,10 @@ def compute_frame_diff(
 class LiveScreenMonitor:
     """Continuous background low-CPU screen stream (~8 FPS) for real-time change detection."""
 
-    def __init__(self, fps: float = 8.0) -> None:
+    def __init__(self, fps: float = 8.0, idle_fps: float = 2.0) -> None:
         self.fps = max(1.0, min(fps, 15.0))
+        self.idle_fps = max(0.5, min(idle_fps, self.fps))
+        self._active_mode = False
         self._running = False
         self._thread: threading.Thread | None = None
         self._lock = threading.Lock()
@@ -126,22 +128,32 @@ class LiveScreenMonitor:
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
+    def set_active(self, active: bool) -> None:
+        """Switch between high-FPS active mode (during batches) and low-CPU idle mode."""
+        self._active_mode = active
+
     def stop(self) -> None:
         self._running = False
 
     def _loop(self) -> None:
-        interval = 1.0 / self.fps
         try:
             import mss
 
             with mss.MSS() as sct:
                 mon = sct.monitors[1] if len(sct.monitors) > 1 else sct.monitors[0]
                 while self._running:
+                    interval = 1.0 / (self.fps if self._active_mode else self.idle_fps)
                     t0 = time.perf_counter()
                     try:
                         shot = sct.grab(mon)
                         img = Image.frombytes("RGB", shot.size, shot.bgra, "raw", "BGRX")
-                        small = img.convert("L").resize((64, 64), Image.Resampling.BILINEAR).tobytes()
+                        # Fast 8x box-reduction before grayscale+64x64 resize (~4x less CPU)
+                        small = (
+                            img.reduce(8)
+                            .convert("L")
+                            .resize((64, 64), Image.Resampling.BILINEAR)
+                            .tobytes()
+                        )
                         with self._lock:
                             if self._latest_frame is not None:
                                 diff = sum(abs(a - b) for a, b in zip(self._latest_frame, small)) / (

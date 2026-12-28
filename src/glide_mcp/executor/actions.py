@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import ctypes
+import re
 import sys
 import time
-from typing import Protocol
+from typing import Callable, Protocol
 
 from glide_mcp.perception.windows import focus_window, get_cursor_position
 
 IS_WINDOWS = sys.platform == "win32"
+
+_INLINE_KEY_RE = re.compile(r"\{([a-zA-Z0-9_+]+)\}")
 
 # Virtual-key codes for common hotkey names
 VK_MAP: dict[str, int] = {
@@ -40,6 +43,57 @@ VK_MAP: dict[str, int] = {
     **{chr(c): ord(chr(c).upper()) for c in range(ord("a"), ord("z") + 1)},
     **{str(d): 0x30 + d for d in range(10)},
 }
+
+
+def parse_type_text_segments(text: str) -> list[tuple[str, str | list[str]]]:
+    """Parse text into visible typing segments and inline key/combo tokens.
+
+    - Normalizes ``\\r\\n`` to ``\\n`` (no stray ``\\r``).
+    - Maps ``\\t`` -> ``("hotkey", ["tab"])`` and ``\\n`` -> ``("hotkey", ["enter"])``.
+    - Maps valid inline tokens like ``{tab}``, ``{enter}``, ``{f2}``, ``{ctrl+b}``,
+      ``{alt+f1}`` to real ``("hotkey", [...])`` events.
+    - Leaves unrecognized brace expressions (e.g. JSON ``{"a": 1}``) as literal text!
+    """
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    segments: list[tuple[str, str | list[str]]] = []
+
+    def _emit_plain(chunk: str) -> None:
+        buf: list[str] = []
+        for ch in chunk:
+            if ch == "\t":
+                if buf:
+                    segments.append(("text", "".join(buf)))
+                    buf.clear()
+                segments.append(("hotkey", ["tab"]))
+            elif ch == "\n":
+                if buf:
+                    segments.append(("text", "".join(buf)))
+                    buf.clear()
+                segments.append(("hotkey", ["enter"]))
+            else:
+                buf.append(ch)
+        if buf:
+            segments.append(("text", "".join(buf)))
+
+    pos = 0
+    for m in _INLINE_KEY_RE.finditer(normalized):
+        raw_expr = m.group(1).strip().lower()
+        parts = [p.strip() for p in raw_expr.split("+") if p.strip()]
+        # Valid only if every part is a known key in VK_MAP (and single letters only in combos
+        # like {ctrl+b}, not bare {a} which could be prose/template text)
+        is_valid_token = bool(parts) and all(p in VK_MAP for p in parts) and (
+            len(parts) > 1 or len(parts[0]) > 1
+        )
+        if not is_valid_token:
+            continue
+        if m.start() > pos:
+            _emit_plain(normalized[pos : m.start()])
+        segments.append(("hotkey", parts))
+        pos = m.end()
+
+    if pos < len(normalized):
+        _emit_plain(normalized[pos:])
+    return segments
 
 
 class InputDriver(Protocol):
@@ -185,36 +239,61 @@ class Win32InputDriver:
         up = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=_MOUSEEVENTF_RIGHTUP)))
         _send_inputs([down, up])
 
-    def type_text(self, text: str) -> None:
-        if not IS_WINDOWS or not text:
+    def _send_unicode_text(self, chunk: str) -> None:
+        if not IS_WINDOWS or not chunk:
             return
         inputs: list[_INPUT] = []
-        for ch in text:
+        for ch in chunk:
             code = ord(ch)
-            if ch == "\n":
-                inputs.append(_INPUT(type=_INPUT_KEYBOARD, union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x0D))))
-                inputs.append(
-                    _INPUT(
-                        type=_INPUT_KEYBOARD,
-                        union=_INPUT_UNION(ki=_KEYBDINPUT(wVk=0x0D, dwFlags=_KEYEVENTF_KEYUP)),
-                    )
+            inputs.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    union=_INPUT_UNION(ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE)),
                 )
-            else:
-                inputs.append(
-                    _INPUT(
-                        type=_INPUT_KEYBOARD,
-                        union=_INPUT_UNION(ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE)),
-                    )
+            )
+            inputs.append(
+                _INPUT(
+                    type=_INPUT_KEYBOARD,
+                    union=_INPUT_UNION(
+                        ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
+                    ),
                 )
-                inputs.append(
-                    _INPUT(
-                        type=_INPUT_KEYBOARD,
-                        union=_INPUT_UNION(
-                            ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
-                        ),
-                    )
-                )
+            )
         _send_inputs(inputs)
+
+    def type_text(
+        self,
+        text: str,
+        should_abort: Callable[[], bool] | None = None,
+        chunk_size: int = 16,
+        chunk_delay_s: float = 0.012,
+    ) -> None:
+        """Type text visibly via real SendInput with \\t, \\n, and {key}/{ctrl+key} support.
+
+        Long text (>24 chars) is typed in smooth visible chunks so the user sees it live
+        and can interrupt mid-sentence via Ctrl+Alt+Esc (`should_abort`).
+        """
+        if not IS_WINDOWS or not text:
+            return
+        segments = parse_type_text_segments(text)
+        for kind, payload in segments:
+            if should_abort is not None and should_abort():
+                return
+            if kind == "hotkey":
+                assert isinstance(payload, list)
+                self.hotkey(payload)
+                time.sleep(0.012)
+            else:
+                assert isinstance(payload, str)
+                if len(payload) <= 24 or chunk_size <= 0:
+                    self._send_unicode_text(payload)
+                else:
+                    for i in range(0, len(payload), chunk_size):
+                        if should_abort is not None and should_abort():
+                            return
+                        self._send_unicode_text(payload[i : i + chunk_size])
+                        if i + chunk_size < len(payload):
+                            time.sleep(chunk_delay_s)
 
     def hotkey(self, keys: list[str]) -> None:
         if not IS_WINDOWS or not keys:
