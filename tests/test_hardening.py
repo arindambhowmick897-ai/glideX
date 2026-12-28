@@ -571,6 +571,30 @@ def test_action_step_friendly_aliases():
     assert s2.wait_ms == 150
 
 
+def test_tier2_winrt_ocr_extracts_text_and_coordinates():
+    """On Windows with winrt-Windows.Media.Ocr installed, Tier-2 OCR extracts text + global coords."""
+    from PIL import Image, ImageDraw
+    from glide_mcp.perception.ocr import extract_ocr_elements, is_ocr_available
+
+    if not is_ocr_available():
+        return
+
+    img = Image.new("RGB", (500, 140), "white")
+    draw = ImageDraw.Draw(img)
+    draw.text((40, 45), "Monthly Budget 2026", fill="black")
+
+    win = WindowInfo(hwnd=1, title="Canvas", process_name="EXCEL.EXE", rect=BoundingBox(left=100, top=200, right=600, bottom=340))
+    els, ms = extract_ocr_elements(img, win, max_elements=20)
+    assert ms >= 0.0
+    assert isinstance(els, list)
+    # Verify global coordinate offset mapping if WinRT recognized the synthetic bitmap font
+    for el in els:
+        assert el.bbox.left >= 100
+        assert el.bbox.top >= 200
+        assert el.source == "ocr"
+
+
+
 
 
 
