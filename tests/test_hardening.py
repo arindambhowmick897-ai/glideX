@@ -700,6 +700,30 @@ def test_resolve_active_window_skips_recording_toolbar():
     assert resolved.title == "Untitled - Notepad"
 
 
+def test_ipc_client_triggers_on_disconnect_when_server_stops():
+    """When the MCP server stops/crashes, LocalIPCClient must fire on_disconnect so the orb closes."""
+    import threading
+    from glide_mcp.ipc import LocalIPCClient, LocalIPCServer
+
+    srv = LocalIPCServer(host="127.0.0.1", port=0)
+    port = srv.start()
+    disconnected_evt = threading.Event()
+    client = LocalIPCClient(
+        host="127.0.0.1",
+        port=port,
+        token=srv.token,
+        on_disconnect=lambda: disconnected_evt.set(),
+    )
+    try:
+        assert client.connect() is True
+        srv.stop()
+        assert disconnected_evt.wait(timeout=2.0) is True
+    finally:
+        client.close()
+        srv.stop()
+
+
+
 
 
 

@@ -222,11 +222,13 @@ class LocalIPCClient:
         port: int,
         token: str,
         on_message: Callable[[dict[str, Any]], None] | None = None,
+        on_disconnect: Callable[[], None] | None = None,
     ) -> None:
         self.host = host
         self.port = port
         self.token = token
         self._on_message = on_message
+        self._on_disconnect = on_disconnect
         self._sock: socket.socket | None = None
         self._running = False
         self._lock = threading.Lock()
@@ -309,3 +311,13 @@ class LocalIPCClient:
             if not chunk:
                 break
             buf += chunk
+
+        # If the server disconnected unexpectedly (forced stop / MCP restart / end_session),
+        # notify the Floating Bar so it closes cleanly instead of lingering as an orphan!
+        was_running = self._running
+        self._running = False
+        if was_running and self._on_disconnect is not None:
+            try:
+                self._on_disconnect()
+            except Exception:
+                pass

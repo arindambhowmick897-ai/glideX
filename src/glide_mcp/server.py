@@ -14,6 +14,8 @@ Behavior:
 
 from __future__ import annotations
 
+import atexit
+import signal
 import subprocess
 import sys
 from typing import Any, Callable
@@ -443,7 +445,7 @@ class GlideSessionController:
         }
 
     def end_session(self) -> dict[str, Any]:
-        """Stop session, clear state, unlock input, and close the Floating Bar."""
+        """Stop session, clear state, unlock input, and close the Floating Bar completely."""
         self.input_locker.release_task_lock()
         self.policy.revoke_window()
         self._session_active = False
@@ -452,14 +454,22 @@ class GlideSessionController:
         self.screen_monitor.stop()
         self.ipc.broadcast({"type": "clear_teach_overlay"})
         self.ipc.broadcast({"type": "close_bar"})
-        if self._bar_proc is not None and self._bar_proc.poll() is None:
-            try:
-                self._bar_proc.terminate()
-            except Exception:
-                pass
+        proc = self._bar_proc
         self._bar_proc = None
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.wait(timeout=0.35)
+            except Exception:
+                try:
+                    proc.terminate()
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
         self.ipc.stop()
-        return {"status": "ended", "window_access_revoked": True}
+        return {"status": "ended", "window_access_revoked": True, "orb_closed": True}
 
     def list_windows(self) -> dict[str, Any]:
         """List all visible open desktop windows (flagging any restricted Banking/WhatsApp windows)."""
@@ -880,6 +890,9 @@ mcp = FastMCP(
         "PERSISTENT CONNECTION RULE (CRITICAL):\n"
         "- Once `start_session` is initiated, KEEP glideX CONNECTED until the user explicitly "
         "asks to disconnect (`disconnect`, `stop glideX`, `end session`) or closes the orb.\n"
+        "- Whenever the user says `disconnect`, `stop`, `close glideX`, or `end session` in chat "
+        "OR in the orb, ALWAYS call `end_session()` immediately so the floating orb closes and "
+        "disappears cleanly from the screen.\n"
         "- After finishing each user task (or right after `start_session` if no task was given yet), "
         "call `wait_for_bar_prompt(timeout_seconds=120)` so commands typed into the bottom-right "
         "circular orb go directly to YOU (the frontier AI agent) instead of a tiny local fallback.\n"
@@ -1084,7 +1097,24 @@ def locate_visual_element(
 
 
 def main() -> None:
-    mcp.run(transport="stdio")
+    def _cleanup(*_args: Any) -> None:
+        try:
+            _controller.end_session()
+        except Exception:
+            pass
+
+    atexit.register(_cleanup)
+    for sig_name in ("SIGINT", "SIGTERM"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda _s, _f: (_cleanup(), sys.exit(0)))
+            except Exception:
+                pass
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        _cleanup()
 
 
 if __name__ == "__main__":

@@ -1062,9 +1062,13 @@ def main() -> None:
             port=args.port,
             token=args.token,
             on_message=lambda msg: bar.ipc_message_received.emit(msg),
+            on_disconnect=lambda: bar.ipc_message_received.emit({"type": "close_bar"}),
         )
         if client.connect():
             bar.ipc_client = client
+        else:
+            # Parent MCP server already gone — exit cleanly instead of leaving an orphan orb
+            sys.exit(0)
 
     bar.show()
     sys.exit(app.exec())
