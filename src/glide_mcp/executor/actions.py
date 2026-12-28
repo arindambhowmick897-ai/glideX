@@ -239,39 +239,36 @@ class Win32InputDriver:
         up = _INPUT(type=_INPUT_MOUSE, union=_INPUT_UNION(mi=_MOUSEINPUT(dwFlags=_MOUSEEVENTF_RIGHTUP)))
         _send_inputs([down, up])
 
-    def _send_unicode_text(self, chunk: str) -> None:
-        if not IS_WINDOWS or not chunk:
+    def _send_unicode_char(self, ch: str) -> None:
+        if not IS_WINDOWS or not ch:
             return
-        inputs: list[_INPUT] = []
-        for ch in chunk:
-            code = ord(ch)
-            inputs.append(
-                _INPUT(
-                    type=_INPUT_KEYBOARD,
-                    union=_INPUT_UNION(ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE)),
-                )
-            )
-            inputs.append(
-                _INPUT(
-                    type=_INPUT_KEYBOARD,
-                    union=_INPUT_UNION(
-                        ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
-                    ),
-                )
-            )
-        _send_inputs(inputs)
+        code = ord(ch)
+        down = _INPUT(
+            type=_INPUT_KEYBOARD,
+            union=_INPUT_UNION(ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE)),
+        )
+        up = _INPUT(
+            type=_INPUT_KEYBOARD,
+            union=_INPUT_UNION(
+                ki=_KEYBDINPUT(wScan=code, dwFlags=_KEYEVENTF_UNICODE | _KEYEVENTF_KEYUP)
+            ),
+        )
+        # Send 1 character [down, up] per SendInput call so Windows 11 WinUI 3 apps
+        # (like modern Notepad / RichEditX) never drop KEYUP or trigger auto-repeat glitches!
+        _send_inputs([down, up])
 
     def type_text(
         self,
         text: str,
         should_abort: Callable[[], bool] | None = None,
-        chunk_size: int = 16,
-        chunk_delay_s: float = 0.012,
+        char_delay_s: float = 0.004,
     ) -> None:
         """Type text visibly via real SendInput with \\t, \\n, and {key}/{ctrl+key} support.
 
-        Long text (>24 chars) is typed in smooth visible chunks so the user sees it live
-        and can interrupt mid-sentence via Ctrl+Alt+Esc (`should_abort`).
+        Sends 1 character per SendInput call with 4ms pacing (~250 chars/sec) so:
+        - Windows 11 WinUI 3 apps (Notepad, Settings, etc.) never drop KEYUP or repeat chars.
+        - Typing looks smooth and readable live on screen.
+        - Ctrl+Alt+Esc (`should_abort`) stops immediately on the very next character.
         """
         if not IS_WINDOWS or not text:
             return
@@ -282,18 +279,15 @@ class Win32InputDriver:
             if kind == "hotkey":
                 assert isinstance(payload, list)
                 self.hotkey(payload)
-                time.sleep(0.012)
+                time.sleep(0.015)
             else:
                 assert isinstance(payload, str)
-                if len(payload) <= 24 or chunk_size <= 0:
-                    self._send_unicode_text(payload)
-                else:
-                    for i in range(0, len(payload), chunk_size):
-                        if should_abort is not None and should_abort():
-                            return
-                        self._send_unicode_text(payload[i : i + chunk_size])
-                        if i + chunk_size < len(payload):
-                            time.sleep(chunk_delay_s)
+                for ch in payload:
+                    if should_abort is not None and should_abort():
+                        return
+                    self._send_unicode_char(ch)
+                    if char_delay_s > 0:
+                        time.sleep(char_delay_s)
 
     def hotkey(self, keys: list[str]) -> None:
         if not IS_WINDOWS or not keys:

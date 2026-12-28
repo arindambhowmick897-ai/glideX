@@ -594,6 +594,22 @@ def test_tier2_winrt_ocr_extracts_text_and_coordinates():
         assert el.source == "ocr"
 
 
+def test_type_text_sends_per_char_and_respects_abort(monkeypatch):
+    """Win32InputDriver.type_text sends 1 char per call (prevents WinUI 3 Notepad repeat glitch) and stops on abort."""
+    from glide_mcp.executor import actions as act_mod
+
+    sent: list[str] = []
+    driver = act_mod.Win32InputDriver()
+    monkeypatch.setattr(act_mod, "IS_WINDOWS", True)
+    monkeypatch.setattr(driver, "_send_unicode_char", lambda ch: sent.append(ch))
+    monkeypatch.setattr(driver, "hotkey", lambda keys: sent.append(f"<{'+'.join(keys)}>"))
+
+    # Abort after 5 characters
+    driver.type_text("[ ] Check emails\n", should_abort=lambda: len(sent) >= 5, char_delay_s=0.0)
+    assert sent == ["[", " ", "]", " ", "C"]
+
+
+
 
 
 
