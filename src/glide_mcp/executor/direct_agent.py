@@ -15,13 +15,10 @@ command VISIBLY ON SCREEN via mouse & keyboard (`BatchExecutor`), NEVER via shel
 from __future__ import annotations
 
 import json
-import os
 import re
-from pathlib import Path
 from typing import Any, Callable
 
 from glide_mcp.executor.batch import BatchExecutor
-from glide_mcp.executor.office_files import organize_files, undo_last_organization
 from glide_mcp.memory.local_llm import LocalLLMBackend
 from glide_mcp.memory.skill_cache import LocalSkillCache
 from glide_mcp.models import ActionStep, ActionType, BatchResult, CheckpointType, SessionMode, UISnapshot, WindowInfo
@@ -314,34 +311,10 @@ class DirectOnScreenAgent:
         self.skill_cache = skill_cache or LocalSkillCache()
 
     def handle_command(self, command: str) -> tuple[str, BatchResult | None]:
-        """Run in ACT mode (file organizer / skill cache / zero-LLM fast-path / local Ollama) or TEACH mode."""
+        """Run in ACT mode (100% live on-screen via skill cache / fast-path / local Ollama) or TEACH mode."""
         low = command.strip().lower()
 
-        # 0. Direct built-in File Organizer commands from the Floating Bar!
-        if low in ("undo organize", "undo file organization", "undo arrange"):
-            res_undo = undo_last_organization()
-            if res_undo.get("success"):
-                return f"Restored {res_undo.get('files_restored', 0)} file(s) back to original locations.", None
-            return str(res_undo.get("reason") or "Nothing to undo."), None
-
-        m_org = re.match(
-            r"^(?:organize|arrange|sort)\s+(?:my\s+)?(downloads|desktop|documents)(?:\s+by\s+(type|date))?$",
-            low,
-        )
-        if m_org:
-            folder_key = m_org.group(1).capitalize()
-            strat = f"by_{m_org.group(2) or 'type'}"
-            folder_path = str(Path(os.path.expanduser("~")) / folder_key)
-            res_org = organize_files(folder_path=folder_path, strategy=strat, dry_run=False)
-            if res_org.get("success"):
-                return (
-                    f"Organized {res_org.get('files_moved', 0)} file(s) in {folder_key} ({strat}). "
-                    "Type 'undo organize' anytime to revert.",
-                    None,
-                )
-            return str(res_org.get("reason") or "Could not organize folder."), None
-
-        # 0b. Instant "see/read this page/screen" command (works in BOTH ACT and TEACH modes!)
+        # 0. Instant "see/read this page/screen" command (works in BOTH ACT and TEACH modes!)
         if re.match(
             r"^(?:see|read|check|inspect|describe|what(?:'s| is) on)\s+(?:this\s+)?(?:page|screen|window|tab)\b",
             low,

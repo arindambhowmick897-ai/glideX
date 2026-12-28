@@ -30,10 +30,6 @@ from glide_mcp.config import GlideConfig
 from glide_mcp.executor.actions import InputDriver, Win32InputDriver
 from glide_mcp.executor.batch import BatchExecutor
 from glide_mcp.executor.direct_agent import DirectOnScreenAgent
-from glide_mcp.executor.office_files import (
-    organize_files as _organize_files_impl,
-    undo_last_organization as _undo_last_organization_impl,
-)
 from glide_mcp.ipc import LocalIPCServer
 from glide_mcp.memory.local_llm import LocalLLMBackend, OllamaBackend
 from glide_mcp.memory.skill_cache import LocalSkillCache
@@ -833,13 +829,13 @@ mcp = FastMCP(
         "controls via `get_session_state()` (and `capture_screen()` only if visual layout is needed), "
         "then call `show_teach_overlay(steps=[...])` referencing the EXACT visible buttons, menus, "
         "and links on their screen so they can step through with Prev/Next.\n"
-        "7. LIVE ON-SCREEN MS OFFICE (EXCEL / WORD): NEVER create Excel sheets or Word documents "
-        "silently in the background with scripts or Python libraries. ALWAYS open Microsoft Excel "
-        "or Microsoft Word VISIBLY ON SCREEN via `run_action_batch` (`['win']` -> type 'Excel' or "
-        "'Word' -> `['enter']`), open a blank workbook/document, and type headers, cells, live "
-        "formulas (`=SUM(...)`), charts (`Alt+F1`), or document text directly inside the real app "
-        "using keyboard/mouse batches (`Tab`, `Enter`, `Ctrl+G` to jump to cells, `Ctrl+S` to save) "
-        "so the user watches everything happen live on screen!"
+        "7. 100% LIVE ON-SCREEN EXECUTION ONLY: NEVER create Excel sheets, Word documents, "
+        "organize/move files, or perform ANY user task silently in the background with scripts, "
+        "Python libraries, or shell commands. ALWAYS open the real Windows app visibly on screen "
+        "(Microsoft Excel, Microsoft Word, File Explorer, Edge/Chrome, etc.) via `run_action_batch` "
+        "and perform every single step visibly with mouse & keyboard so the user watches everything "
+        "happen live on screen (with physical user input locked during execution and Ctrl+Alt+Esc "
+        "always active for emergency revoke)."
     ),
 )
 
@@ -967,44 +963,6 @@ def capture_screen(
         ]
     except Exception:
         return [res]
-
-
-@mcp.tool()
-def organize_files(
-    folder_path: str,
-    strategy: str = "by_type",
-    custom_rules: dict[str, list[str]] | None = None,
-    dry_run: bool = False,
-) -> dict[str, Any]:
-    """Safely arrange files in a folder (e.g. Downloads, Desktop, Documents) using strategy
-    'by_type', 'by_date', or 'custom' keyword rules. Collision-safe, skips hidden/system files,
-    blocks C:\\Windows & Program Files, and saves an Undo manifest."""
-    _controller.ipc.broadcast({"type": "task_state", "running": True})
-    try:
-        res = _organize_files_impl(
-            folder_path=folder_path,
-            strategy=strategy,
-            custom_rules=custom_rules,
-            dry_run=dry_run,
-        )
-        if res.get("success") and not dry_run:
-            _controller.memory.record_step(
-                f"Organized {res.get('files_moved', 0)} file(s) in {res.get('folder')}"
-            )
-        return res
-    finally:
-        _controller.ipc.broadcast({"type": "task_state", "running": False})
-
-
-@mcp.tool()
-def undo_last_file_organization() -> dict[str, Any]:
-    """Revert the most recent `organize_files` run, restoring every file to its original path."""
-    res = _undo_last_organization_impl()
-    if res.get("success"):
-        _controller.memory.record_step(
-            f"Undid file organization: restored {res.get('files_restored', 0)} file(s)"
-        )
-    return res
 
 
 @mcp.tool()
