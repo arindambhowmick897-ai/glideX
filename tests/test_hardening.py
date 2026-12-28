@@ -525,5 +525,52 @@ def test_compact_batch_outcomes_on_success(monkeypatch):
         ctrl.end_session()
 
 
+def test_uia_hard_timeout_and_slow_window_cache(monkeypatch):
+    """extract_uia_snapshot must return in <=hard_timeout_s even if COM hangs, and cache slow windows."""
+    import time as _t
+    from glide_mcp.perception import uia as uia_mod
+
+    uia_mod._SLOW_UIA_CACHE.clear()
+    calls = {"count": 0}
+
+    def _hanging_sync(_hwnd, _title, _max_el, _max_ms):
+        calls["count"] += 1
+        _t.sleep(2.0)
+        return []
+
+    monkeypatch.setattr(uia_mod, "_extract_uia_raw_sync", _hanging_sync)
+    monkeypatch.setattr(uia_mod.sys, "platform", "win32")
+
+    win = WindowInfo(hwnd=5555, title="Save As", process_name="EXCEL.EXE", rect=BoundingBox(left=0, top=0, right=800, bottom=600))
+    t0 = _t.perf_counter()
+    snap1 = uia_mod.extract_uia_snapshot(win, hard_timeout_s=0.18)
+    elapsed1 = _t.perf_counter() - t0
+    assert elapsed1 < 0.6
+    assert snap1.elements == []
+    assert calls["count"] == 1
+
+    # Second call for same slow window returns immediately from slow-UIA cache without spawning another thread
+    t1 = _t.perf_counter()
+    snap2 = uia_mod.extract_uia_snapshot(win, hard_timeout_s=0.18)
+    elapsed2 = _t.perf_counter() - t1
+    assert elapsed2 < 0.05
+    assert snap2.elements == []
+    assert calls["count"] == 1
+    uia_mod._SLOW_UIA_CACHE.clear()
+
+
+def test_action_step_friendly_aliases():
+    """ActionStep accepts type->action, ms->wait_ms, seconds->wait_ms, hwnd->target_hwnd."""
+    s1 = ActionStep(**{"type": "wait", "seconds": 0.8})
+    assert s1.action == ActionType.WAIT
+    assert s1.wait_ms == 800
+
+    s2 = ActionStep(**{"type": "focus", "hwnd": 1234, "ms": 150})
+    assert s2.action == ActionType.FOCUS
+    assert s2.target_hwnd == 1234
+    assert s2.wait_ms == 150
+
+
+
 
 

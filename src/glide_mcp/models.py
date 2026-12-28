@@ -5,7 +5,7 @@ from __future__ import annotations
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 class SessionMode(str, Enum):
@@ -129,6 +129,23 @@ class ActionStep(BaseModel):
     checkpoint_value: str | None = None
     allow_destructive: bool = False
     description: str = ""
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        d = dict(data)
+        if "action" not in d and "type" in d:
+            d["action"] = d.pop("type")
+        if "target_hwnd" not in d and "hwnd" in d:
+            d["target_hwnd"] = d.pop("hwnd")
+        if "wait_ms" not in d:
+            if "ms" in d:
+                d["wait_ms"] = int(d.pop("ms"))
+            elif "seconds" in d:
+                d["wait_ms"] = max(0, min(10000, int(round(float(d.pop("seconds")) * 1000))))
+        return d
 
 
 class StepOutcome(BaseModel):

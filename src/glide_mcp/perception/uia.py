@@ -252,71 +252,143 @@ def _get_thread_uia_client():
     return uia, cr, not_offscreen
 
 
+# Remember windows whose UIA COM tree hung (>hard_timeout) for 30s so we never re-hang
+_SLOW_UIA_LOCK = threading.Lock()
+_SLOW_UIA_CACHE: dict[tuple[int, str], float] = {}
+_SLOW_UIA_TTL_SECONDS = 30.0
+
+_FILE_DIALOG_TITLES: frozenset[str] = frozenset(
+    {"save as", "open", "save", "browse", "select folder", "choose file"}
+)
+
+
+def _is_slow_uia_cached(hwnd: int, title: str) -> bool:
+    key = (hwnd, title)
+    now = time.monotonic()
+    with _SLOW_UIA_LOCK:
+        exp = _SLOW_UIA_CACHE.get(key)
+        if exp is None:
+            return False
+        if now >= exp:
+            _SLOW_UIA_CACHE.pop(key, None)
+            return False
+        return True
+
+
+def _mark_slow_uia(hwnd: int, title: str, ttl: float = _SLOW_UIA_TTL_SECONDS) -> None:
+    with _SLOW_UIA_LOCK:
+        if len(_SLOW_UIA_CACHE) >= 128:
+            _SLOW_UIA_CACHE.clear()
+        _SLOW_UIA_CACHE[(hwnd, title)] = time.monotonic() + ttl
+
+
+def _extract_uia_raw_sync(
+    hwnd: int,
+    title: str,
+    max_elements: int,
+    max_ms: float,
+) -> list[RawUIANode]:
+    """Run native COM UIA extraction on the current worker thread."""
+    t0 = time.perf_counter()
+    raw_nodes: list[RawUIANode] = []
+    try:
+        uia, cr, cond = _get_thread_uia_client()
+        root = uia.ElementFromHandle(hwnd)
+        if root is None:
+            return raw_nodes
+
+        # File dialogs (Save As / Open) embed a huge File Explorer/OneDrive tree that can
+        # hang TreeScope_Descendants for 2+ minutes — use fast TreeScope_Children (2) instead!
+        low_title = (title or "").strip().lower()
+        scope = 2 if low_title in _FILE_DIALOG_TITLES else 4  # 2=Children, 4=Descendants
+        arr = root.FindAllBuildCache(scope, cond, cr)
+        total = arr.Length if arr else 0
+        deadline = t0 + (max_ms / 1000.0)
+        cap = min(total, max_elements * 6)
+
+        for i in range(cap):
+            # Even if FindAllBuildCache itself took >max_ms (e.g. heavy Excel/Word),
+            # still inspect at least `max_elements` items instead of returning 0!
+            if i >= max_elements and i % 32 == 0 and time.perf_counter() > deadline:
+                break
+            try:
+                item = arr.GetElement(i)
+                ctype_id = int(item.CachedControlType)
+                ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id)
+                if ctype_name is None:
+                    continue
+                rect = item.CachedBoundingRectangle
+                if rect.right <= rect.left or rect.bottom <= rect.top:
+                    continue
+
+                val: str | None = None
+                # Skip DocumentControl (50030) Value so Word/Chrome never copy megabytes of text!
+                if ctype_id in (50004, 50003):
+                    try:
+                        raw_v = item.GetCachedPropertyValue(30045)
+                        if isinstance(raw_v, str) and raw_v:
+                            val = raw_v[:120]
+                    except Exception:
+                        val = None
+
+                raw_nodes.append(
+                    RawUIANode(
+                        control_type=ctype_name,
+                        name=item.CachedName or "",
+                        value=val,
+                        bbox=BoundingBox(
+                            left=int(rect.left),
+                            top=int(rect.top),
+                            right=int(rect.right),
+                            bottom=int(rect.bottom),
+                        ),
+                        enabled=bool(item.CachedIsEnabled),
+                        is_offscreen=bool(item.CachedIsOffscreen),
+                    )
+                )
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return raw_nodes
+
+
 def extract_uia_snapshot(
     window: WindowInfo,
     max_depth: int = 8,
     max_elements: int = 60,
     max_ms: float = 180.0,
+    hard_timeout_s: float = 0.45,
 ) -> UISnapshot:
-    """Capture a pruned UIA snapshot in 1 native COM call (~15-65ms even on deep Chrome trees)."""
+    """Capture a pruned UIA snapshot with a hard wall-clock timeout (~450ms max).
+
+    Prevents hung Windows COM calls (e.g. Excel's virtual grid or Save As OneDrive trees)
+    from ever stalling a batch for 60-135+ seconds.
+    """
     t0 = time.perf_counter()
     raw_nodes: list[RawUIANode] = []
 
     if sys.platform == "win32" and window.hwnd:
-        try:
-            uia, cr, cond = _get_thread_uia_client()
-            root = uia.ElementFromHandle(window.hwnd)
-            if root is not None:
-                # TreeScope_Descendants = 4
-                arr = root.FindAllBuildCache(4, cond, cr)
-                total = arr.Length if arr else 0
-                deadline = t0 + (max_ms / 1000.0)
-                cap = min(total, max_elements * 6)
+        if not _is_slow_uia_cached(window.hwnd, window.title):
+            result_box: list[list[RawUIANode]] = []
+            done_evt = threading.Event()
 
-                for i in range(cap):
-                    # Even if FindAllBuildCache itself took >max_ms (e.g. heavy Excel/Word),
-                    # still inspect at least `max_elements` items instead of returning 0!
-                    if i >= max_elements and i % 32 == 0 and time.perf_counter() > deadline:
-                        break
-                    try:
-                        item = arr.GetElement(i)
-                        ctype_id = int(item.CachedControlType)
-                        ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id)
-                        if ctype_name is None:
-                            continue
-                        rect = item.CachedBoundingRectangle
-                        if rect.right <= rect.left or rect.bottom <= rect.top:
-                            continue
+            def _worker() -> None:
+                try:
+                    result_box.append(
+                        _extract_uia_raw_sync(window.hwnd, window.title, max_elements, max_ms)
+                    )
+                finally:
+                    done_evt.set()
 
-                        val: str | None = None
-                        # Skip DocumentControl (50030) Value so Word/Chrome never copy megabytes of text!
-                        if ctype_id in (50004, 50003):
-                            try:
-                                raw_v = item.GetCachedPropertyValue(30045)
-                                if isinstance(raw_v, str) and raw_v:
-                                    val = raw_v[:120]
-                            except Exception:
-                                val = None
-
-                        raw_nodes.append(
-                            RawUIANode(
-                                control_type=ctype_name,
-                                name=item.CachedName or "",
-                                value=val,
-                                bbox=BoundingBox(
-                                    left=int(rect.left),
-                                    top=int(rect.top),
-                                    right=int(rect.right),
-                                    bottom=int(rect.bottom),
-                                ),
-                                enabled=bool(item.CachedIsEnabled),
-                                is_offscreen=bool(item.CachedIsOffscreen),
-                            )
-                        )
-                    except Exception:
-                        continue
-        except Exception:
-            pass
+            t = threading.Thread(target=_worker, daemon=True)
+            t.start()
+            if done_evt.wait(timeout=max(0.15, hard_timeout_s)):
+                if result_box:
+                    raw_nodes = result_box[0]
+            else:
+                # Hard timeout hit — remember this slow window for 30s so we never re-hang!
+                _mark_slow_uia(window.hwnd, window.title)
 
     kept, pruned = prune_uia_nodes(raw_nodes, window.rect, max_elements=max_elements)
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
