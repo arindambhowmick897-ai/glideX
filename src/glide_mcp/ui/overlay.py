@@ -77,8 +77,22 @@ class TeachOverlayWindow(QWidget):
         self._anim_start: float = time.monotonic()
         self._timer = QTimer(self)
         self._timer.setInterval(16)  # ~60 FPS smooth pointer animation
-        self._timer.timeout.connect(self.update)
+        self._timer.timeout.connect(self._on_tick)
         self._sync_virtual_geometry()
+
+    def _on_tick(self) -> None:
+        if not self._steps:
+            self._timer.stop()
+            self.hide()
+            return
+        if not self._is_target_window_active():
+            if self.isVisible():
+                self.hide()
+            return
+        if not self.isVisible():
+            self.show()
+            _apply_win32_click_through(int(self.winId()))
+        self.update()
 
     def _sync_virtual_geometry(self) -> None:
         app = QApplication.instance()
@@ -118,8 +132,8 @@ class TeachOverlayWindow(QWidget):
         self._target_hwnd = 0
         if self._timer.isActive():
             self._timer.stop()
-        self.update()
         self.hide()
+        self.update()
 
     def _is_target_window_active(self) -> bool:
         """Show arrows ONLY when the taught window (or the glideX bar over it) is in the foreground."""
@@ -182,7 +196,15 @@ class TeachOverlayWindow(QWidget):
         return tip, tail, QRectF(cx, cy, card_w, card_h)
 
     def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        # Explicitly wipe the Win32 WS_EX_LAYERED alpha buffer every frame so previous
+        # arrows/rings can NEVER leave frozen ghost pixels behind!
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_Source)
+        painter.fillRect(self.rect(), Qt.GlobalColor.transparent)
+        painter.setCompositionMode(QPainter.CompositionMode.CompositionMode_SourceOver)
+
         if not self._steps or not self._is_target_window_active():
+            painter.end()
             return
 
         elapsed = max(0.0, time.monotonic() - self._anim_start)
@@ -194,7 +216,6 @@ class TeachOverlayWindow(QWidget):
         # Smooth pulsing radial ripple (0 -> 1 every 1.4s)
         ripple = (elapsed % 1.4) / 1.4
 
-        painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setRenderHint(QPainter.RenderHint.TextAntialiasing, True)
         painter.setOpacity(0.15 + 0.85 * ease_in)

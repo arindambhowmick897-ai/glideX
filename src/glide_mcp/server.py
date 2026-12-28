@@ -798,8 +798,9 @@ class GlideSessionController:
         """Display scrollable Teach Mode steps in the Floating Bar card + animated click-through
         pointer arrows pointing directly at each step's target button/control on screen."""
         self._touch_mcp_activity()
-        if self.input_locker.is_task_locked:
-            self.input_locker.heartbeat()
+        # Always unlock user mouse/keyboard when displaying a Teach overlay so user can click Next/Prev or the button!
+        self.input_locker.release_task_lock()
+        self.ipc.broadcast({"type": "task_state", "running": False})
         target_win = self._resolve_active_window()
         perm = self.policy.check_perception_allowed(target_window=target_win)
         if not perm.allowed:
@@ -896,6 +897,13 @@ class GlideSessionController:
         Holds continuous physical input lock across multi-batch tasks until `send_bar_reply()`,
         `wait_for_bar_prompt()`, `end_session()`, `Ctrl+Alt+Esc` (Pause & Redirect), or watchdog."""
         parsed_steps = [ActionStep(**a) for a in actions]
+        # Auto-clear any stale Teach Mode arrow/ring before scrolling, clicking, or switching windows
+        # so old arrows NEVER hover over shifted page content!
+        if any(
+            s.action.value in ("scroll", "click", "double_click", "focus", "hotkey")
+            for s in parsed_steps
+        ):
+            self.ipc.broadcast({"type": "clear_teach_overlay"})
         if self.policy.mode == SessionMode.ACT and not self.policy.is_killed and not self.policy.is_paused:
             self.input_locker.acquire_task_lock()
         self.ipc.broadcast({"type": "task_state", "running": True})

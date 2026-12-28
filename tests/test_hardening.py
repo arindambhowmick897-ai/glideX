@@ -824,6 +824,58 @@ def test_show_teach_overlay_resolves_element_id_bbox_for_animated_arrow():
         ctrl.end_session()
 
 
+def test_scroll_batch_auto_clears_stale_teach_overlay_and_show_teach_unlocks_input(monkeypatch):
+    """Scrolling/clicking auto-clears stale Teach arrows, and show_teach_overlay unlocks user input."""
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.executor import input_lock as il
+    from glide_mcp.models import UIElement
+    from glide_mcp.server import GlideSessionController
+
+    monkeypatch.setattr(il, "IS_WINDOWS", False)
+    win = WindowInfo(hwnd=44, title="Site - Edge", process_name="msedge.exe", rect=BoundingBox(left=0, top=0, right=1400, bottom=900))
+    el = UIElement(id="e1", role="Button", name="Docs", bbox=BoundingBox(left=200, top=220, right=280, bottom=252))
+    snap = UISnapshot(window=win, elements=[el], page_url="https://example.com")
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    broadcasts: list[dict] = []
+    ctrl = GlideSessionController(
+        config=GlideConfig(auto_launch_bar=False, auto_start_ollama=False),
+        driver=_MockDriver(),
+        foreground_fn=lambda: win,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        snapshot_fn=lambda _w: snap,
+    )
+    ctrl.input_locker.enabled = True
+    monkeypatch.setattr(ctrl.ipc, "broadcast", lambda payload: (broadcasts.append(payload), 1)[1])
+
+    ctrl.start_session(mode="act", goal="Teach with scroll", include_initial_state=False)
+    try:
+        ctrl.input_locker.acquire_task_lock()
+        assert ctrl.input_locker.is_task_locked is True
+
+        # Showing Teach arrows must immediately unlock user input
+        ctrl.show_teach_overlay(steps=[{"title": "Docs", "instruction": "Open docs", "element_id": "e1"}])
+        assert ctrl.input_locker.is_task_locked is False
+
+        # Scrolling must auto-broadcast clear_teach_overlay before executing so old arrows never linger
+        broadcasts.clear()
+        ctrl.run_action_batch([{"action": "scroll", "x": 500, "y": 500, "scroll_delta": -4, "wait_ms": 0}], skip_post_snapshot=True)
+        assert any(m.get("type") == "clear_teach_overlay" for m in broadcasts)
+    finally:
+        ctrl.end_session()
+
+
+
 
 
 
