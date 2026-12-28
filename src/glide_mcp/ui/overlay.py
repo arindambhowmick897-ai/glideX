@@ -320,13 +320,13 @@ class TeachOverlayWindow(QWidget):
                 self.fade_out_and_clear()
                 return
 
-        # Check every 280ms if the target button itself moved (e.g. touchpad scroll, scrollbar drag,
-        # PageDown/Space/Arrow keys) — catches 100% of scroll methods!
+        # Check every 200ms if the target element moved or scrolled off-screen (catches 100% of
+        # scroll methods: mouse wheel, ASUS Precision Touchpad, scrollbar drag, PageDown/Space/Arrows!)
         if (
             IS_WINDOWS
             and self._target_hwnd
             and not self._drift_checking
-            and (now - self._last_drift_check) >= 0.28
+            and (now - self._last_drift_check) >= 0.20
             and (now - self._anim_start) >= 0.35
         ):
             step0 = self._steps[0]
@@ -336,13 +336,24 @@ class TeachOverlayWindow(QWidget):
                 orig_cx, orig_cy = step0.bbox.center
                 hwnd_snap = self._target_hwnd
                 name_snap = step0.target_name
+                win_rect_snap = self._target_initial_rect
 
                 def _check_drift() -> None:
                     try:
-                        live_bb = relocate_element_in_window(hwnd_snap, name_snap, None, hard_timeout_s=0.22)
-                        if live_bb is not None:
-                            ncx, ncy = live_bb.center
-                            if abs(ncx - orig_cx) > 12 or abs(ncy - orig_cy) > 12:
+                        live_bb = relocate_element_in_window(
+                            hwnd_snap, name_snap, None, hard_timeout_s=0.25
+                        )
+                        if live_bb is None:
+                            # Element scrolled completely off-screen or disappeared -> dismiss immediately!
+                            self._dismiss_requested.emit()
+                            return
+                        ncx, ncy = live_bb.center
+                        if abs(ncx - orig_cx) > 10 or abs(ncy - orig_cy) > 10:
+                            self._dismiss_requested.emit()
+                            return
+                        if win_rect_snap is not None:
+                            _wl, wt_top, _wr, wb_bot = win_rect_snap
+                            if live_bb.bottom < wt_top + 60 or live_bb.top > wb_bot - 15:
                                 self._dismiss_requested.emit()
                     finally:
                         self._drift_checking = False
@@ -465,20 +476,22 @@ class TeachOverlayWindow(QWidget):
             if local_rect.isEmpty():
                 continue
 
-            # 1. Soft luminous focus halo around the exact target control (sleek, zero heavy boxes)
-            halo_rect = local_rect.adjusted(-3.0, -3.0, 3.0, 3.0)
-            outer_halo = QColor(sky)
-            outer_halo.setAlpha(42)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(outer_halo, 5.0))
-            painter.drawRoundedRect(halo_rect, 8.0, 8.0)
+            # 1. Soft luminous focus halo around buttons/inputs (skip giant container boxes >280x90
+            # so large dropzones/cards never get a distracting oversized frame!)
+            if local_rect.width() <= 280.0 and local_rect.height() <= 90.0:
+                halo_rect = local_rect.adjusted(-3.0, -3.0, 3.0, 3.0)
+                outer_halo = QColor(sky)
+                outer_halo.setAlpha(42)
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.setPen(QPen(outer_halo, 5.0))
+                painter.drawRoundedRect(halo_rect, 8.0, 8.0)
 
-            ring_grad = QLinearGradient(halo_rect.topLeft(), halo_rect.bottomRight())
-            ring_grad.setColorAt(0.0, cyan)
-            ring_grad.setColorAt(0.55, sky)
-            ring_grad.setColorAt(1.0, indigo)
-            painter.setPen(QPen(QBrush(ring_grad), 1.6))
-            painter.drawRoundedRect(halo_rect, 8.0, 8.0)
+                ring_grad = QLinearGradient(halo_rect.topLeft(), halo_rect.bottomRight())
+                ring_grad.setColorAt(0.0, cyan)
+                ring_grad.setColorAt(0.55, sky)
+                ring_grad.setColorAt(1.0, indigo)
+                painter.setPen(QPen(QBrush(ring_grad), 1.6))
+                painter.drawRoundedRect(halo_rect, 8.0, 8.0)
 
             # Measure typography for the frosted glass callout card
             title_text = (step.title or f"Step {step.step_number}").strip()

@@ -811,7 +811,9 @@ class GlideSessionController:
         }
         resolved_steps: list[TeachStep] = []
         for i, raw in enumerate(steps, start=1):
-            instr = str(raw.get("instruction") or "").strip()
+            instr = str(
+                raw.get("instruction") or raw.get("description") or raw.get("text") or ""
+            ).strip()
             title = str(raw.get("title") or "").strip()
             if not instr and not title:
                 continue
