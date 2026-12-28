@@ -911,7 +911,11 @@ mcp = FastMCP(
         "(Microsoft Excel, Microsoft Word, File Explorer, Edge/Chrome, etc.) via `run_action_batch` "
         "and perform every single step visibly with mouse & keyboard so the user watches everything "
         "happen live on screen (with physical user input locked during execution and Ctrl+Alt+Esc "
-        "always active for emergency revoke)."
+        "always active for Pause & Redirect).\n"
+        "8. NO BLIND DUPLICATE CREATES: Never repeat a create / New Folder (Ctrl+Shift+N) / Save "
+        "action just because the new item did not appear in the top-80 UIA list — verify by name "
+        "first using `checkpoint='element_present'` + `checkpoint_value='<name>'` (which searches "
+        "the whole window via native FindFirst) or check the address bar/title."
     ),
 )
 

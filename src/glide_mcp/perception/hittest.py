@@ -85,37 +85,57 @@ def relocate_element_in_window(
     hwnd: int,
     expected_name: str,
     expected_role: str | None = None,
+    hard_timeout_s: float = 0.45,
 ) -> BoundingBox | None:
-    """Find a shifted element by exact name inside `hwnd` via native C++ UIA FindFirst (~15-40ms)."""
+    """Find an element by exact name anywhere inside `hwnd` via native C++ UIA FindFirst (~15-40ms).
+
+    Not limited to the top-80 snapshot budget, and guarded by a hard wall-clock timeout so
+    it can never stall on huge virtual grids or OneDrive trees.
+    """
     if not IS_WINDOWS or not hwnd or not expected_name:
         return None
-    try:
-        uia, _cr, _cond = _get_thread_uia_client()
-        root = uia.ElementFromHandle(int(hwnd))
-        if root is None:
-            return None
-        # UIA_NamePropertyId = 30005, TreeScope_Descendants = 4
-        name_cond = uia.CreatePropertyCondition(30005, expected_name)
-        found = root.FindFirst(4, name_cond)
-        if found is None:
-            return None
-        rect = found.CurrentBoundingRectangle
-        if rect.right <= rect.left or rect.bottom <= rect.top:
-            return None
-        if expected_role:
-            ctype_id = int(found.CurrentControlType)
-            ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
-            short_role = ROLE_SHORT_NAMES.get(ctype_name, ctype_name.replace("Control", ""))
-            if short_role and short_role.lower() != expected_role.lower():
-                return None
-        return BoundingBox(
-            left=int(rect.left),
-            top=int(rect.top),
-            right=int(rect.right),
-            bottom=int(rect.bottom),
-        )
-    except Exception:
-        return None
+    import threading
+
+    result_box: list[BoundingBox | None] = []
+    done_evt = threading.Event()
+
+    def _worker() -> None:
+        try:
+            uia, _cr, _cond = _get_thread_uia_client()
+            root = uia.ElementFromHandle(int(hwnd))
+            if root is None:
+                return
+            # UIA_NamePropertyId = 30005, TreeScope_Descendants = 4
+            name_cond = uia.CreatePropertyCondition(30005, expected_name)
+            found = root.FindFirst(4, name_cond)
+            if found is None:
+                return
+            rect = found.CurrentBoundingRectangle
+            if rect.right <= rect.left or rect.bottom <= rect.top:
+                return
+            if expected_role:
+                ctype_id = int(found.CurrentControlType)
+                ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
+                short_role = ROLE_SHORT_NAMES.get(ctype_name, ctype_name.replace("Control", ""))
+                if short_role and short_role.lower() != expected_role.lower():
+                    return
+            result_box.append(
+                BoundingBox(
+                    left=int(rect.left),
+                    top=int(rect.top),
+                    right=int(rect.right),
+                    bottom=int(rect.bottom),
+                )
+            )
+        except Exception:
+            pass
+        finally:
+            done_evt.set()
+
+    threading.Thread(target=_worker, daemon=True).start()
+    if done_evt.wait(timeout=max(0.15, hard_timeout_s)) and result_box:
+        return result_box[0]
+    return None
 
 
 def is_element_match(expected_name: str, actual_name: str) -> bool:

@@ -62,14 +62,16 @@ class UIElement(BaseModel):
     value: str | None = None
     bbox: BoundingBox
     enabled: bool = True
+    is_selected: bool = False
     source: Literal["uia", "ocr"] = "uia"
 
     def to_compact_line(self) -> str:
         """Ultra-compact 1-line token-efficient representation."""
         val_part = f' val="{self.value[:40]}"' if self.value else ""
+        sel_part = " [selected]" if self.is_selected else ""
         dis_part = " [disabled]" if not self.enabled else ""
         cx, cy = self.bbox.center
-        return f'{self.id}|{self.role}|"{self.name[:60]}"{val_part}@({cx},{cy}){dis_part}'
+        return f'{self.id}|{self.role}|"{self.name[:60]}"{val_part}{sel_part}@({cx},{cy}){dis_part}'
 
 
 class UISnapshot(BaseModel):

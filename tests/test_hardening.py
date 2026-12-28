@@ -609,6 +609,79 @@ def test_type_text_sends_per_char_and_respects_abort(monkeypatch):
     assert sent == ["[", " ", "]", " ", "C"]
 
 
+def test_element_present_checkpoint_uses_whole_window_findfirst():
+    """ELEMENT_PRESENT must find items via FindFirst even when absent from top-80 snapshot."""
+    win = WindowInfo(hwnd=42, title="Desktop", process_name="explorer.exe", rect=BoundingBox(left=0, top=0, right=1200, bottom=800))
+    empty_snap = UISnapshot(window=win, elements=[])
+    relocate_calls: list[tuple[int, str]] = []
+
+    def _fake_relocate(hwnd: int, name: str, role: str | None = None):
+        relocate_calls.append((hwnd, name))
+        if name == "glideX_Test_Notes":
+            return BoundingBox(left=300, top=400, right=460, bottom=430)
+        return None
+
+    class _MockDriver:
+        def move(self, x, y): pass
+        def click(self, x, y): pass
+        def double_click(self, x, y): pass
+        def right_click(self, x, y): pass
+        def type_text(self, t): pass
+        def hotkey(self, k): pass
+        def scroll(self, x, y, d): pass
+        def focus(self, h): return True
+
+    ex = BatchExecutor(
+        policy=SecurityPolicyEngine(),
+        driver=_MockDriver(),
+        snapshot_fn=lambda _w: empty_snap,
+        cursor_fn=lambda: (400, 400),
+        foreground_fn=lambda: win,
+        relocate_fn=_fake_relocate,
+    )
+    res, _ = ex.run_batch(
+        [
+            ActionStep(
+                action=ActionType.WAIT,
+                wait_ms=0,
+                checkpoint=CheckpointType.ELEMENT_PRESENT,
+                checkpoint_value="glideX_Test_Notes",
+            )
+        ],
+        initial_snapshot=empty_snap,
+    )
+    assert res.success is True
+    assert relocate_calls == [(42, "glideX_Test_Notes")]
+
+
+def test_guarded_selected_priority_preserves_browser_tier_and_caps_at_three():
+    """Selected browser tab must NEVER jump above webpage controls, and at most 3 selected items promote."""
+    from glide_mcp.perception.uia import RawUIANode, prune_uia_nodes
+
+    win_rect = BoundingBox(left=0, top=0, right=1200, bottom=800)
+    doc = RawUIANode("DocumentControl", "Page", None, BoundingBox(left=0, top=100, right=1200, bottom=800))
+    selected_tab = RawUIANode("TabItemControl", "Active Tab", None, BoundingBox(left=20, top=20, right=140, bottom=50), is_selected=True)
+    page_btn = RawUIANode("ButtonControl", "Create repository", None, BoundingBox(left=200, top=250, right=340, bottom=290))
+
+    kept, _ = prune_uia_nodes([selected_tab, doc, page_btn], win_rect, max_elements=10)
+    names = [e.name for e in kept]
+    assert names.index("Create repository") < names.index("Active Tab")
+    tab_el = next(e for e in kept if e.name == "Active Tab")
+    assert "[selected]" in tab_el.to_compact_line()
+
+    # Cap promoted selected items at 3 so Ctrl+A never reorders 10+ items ahead of normal controls
+    many_sel = [
+        RawUIANode("ListItemControl", f"File{i}", None, BoundingBox(left=50, top=100 + i * 25, right=200, bottom=120 + i * 25), is_selected=True)
+        for i in range(6)
+    ]
+    normal_first = RawUIANode("ButtonControl", "New", None, BoundingBox(left=10, top=10, right=60, bottom=40))
+    kept2, _ = prune_uia_nodes([normal_first] + many_sel, win_rect, max_elements=10)
+    names2 = [e.name for e in kept2]
+    # Only File0, File1, File2 promote ahead of "New"; File3..5 remain after "New"
+    assert names2[:4] == ["File0", "File1", "File2", "New"]
+
+
+
 
 
 

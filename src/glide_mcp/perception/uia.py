@@ -101,6 +101,7 @@ class RawUIANode:
     bbox: BoundingBox
     enabled: bool = True
     is_offscreen: bool = False
+    is_selected: bool = False
 
 
 def prune_uia_nodes(
@@ -124,9 +125,11 @@ def prune_uia_nodes(
                 best_doc_area = area
                 doc_rect = node.bbox
 
-    candidates: list[tuple[int, RawUIANode, str, str, str | None]] = []
+    candidates: list[tuple[int, int, RawUIANode, str, str, str | None]] = []
     seen_keys: set[tuple[str, str, int, int]] = set()
     pruned = 0
+    promoted_selected = 0
+    max_promoted_selected = 3
 
     for node in raw_nodes:
         if node.is_offscreen:
@@ -192,13 +195,21 @@ def prune_uia_nodes(
         else:
             priority = 0 if is_interactive else 1
 
-        candidates.append((priority, node, short_role, clean_name, clean_val))
+        # Promote at most 3 [selected] items ONLY within their existing priority tier so:
+        # - Browser webpage controls ALWAYS stay above browser tabs/chrome
+        # - Ctrl+A / 32-cell Excel selections NEVER crowd out buttons or forms
+        sel_subprio = 1
+        if node.is_selected and promoted_selected < max_promoted_selected:
+            sel_subprio = 0
+            promoted_selected += 1
 
-    # Stable sort preserves DOM reading order within each priority tier
-    candidates.sort(key=lambda item: item[0])
+        candidates.append((priority, sel_subprio, node, short_role, clean_name, clean_val))
+
+    # Stable sort preserves DOM reading order within each (priority, sel_subprio) bucket
+    candidates.sort(key=lambda item: (item[0], item[1]))
 
     kept: list[UIElement] = []
-    for _prio, node, short_role, clean_name, clean_val in candidates:
+    for _prio, _sel_sub, node, short_role, clean_name, clean_val in candidates:
         if len(kept) >= max_elements:
             pruned += 1
             continue
@@ -210,6 +221,7 @@ def prune_uia_nodes(
                 value=clean_val,
                 bbox=node.bbox,
                 enabled=node.enabled,
+                is_selected=node.is_selected,
                 source="uia",
             )
         )
@@ -239,9 +251,9 @@ def _get_thread_uia_client():
         )
 
     # Batch-cache ControlType(30003), Name(30005), BoundingRectangle(30001),
-    # IsEnabled(30010), IsOffscreen(30022), Value.Value(30045) in ONE COM call
+    # IsEnabled(30010), IsOffscreen(30022), Value.Value(30045), SelectionItem.IsSelected(30079)
     cr = uia.CreateCacheRequest()
-    for pid in (30003, 30005, 30001, 30010, 30022, 30045):
+    for pid in (30003, 30005, 30001, 30010, 30022, 30045, 30079):
         cr.AddProperty(pid)
 
     # Filter out offscreen elements inside Windows C++ before returning to Python
@@ -331,6 +343,17 @@ def _extract_uia_raw_sync(
                     except Exception:
                         val = None
 
+                # Strictly require Python `bool` True for SelectionItem.IsSelected (30079) so
+                # Windows' NotSupported COM sentinel object NEVER evaluates truthy!
+                is_sel = False
+                if ctype_id in (50007, 50019, 50024, 50029):  # ListItem, Tab, TreeItem, DataItem
+                    try:
+                        raw_sel = item.GetCachedPropertyValue(30079)
+                        if isinstance(raw_sel, bool) and raw_sel is True:
+                            is_sel = True
+                    except Exception:
+                        is_sel = False
+
                 raw_nodes.append(
                     RawUIANode(
                         control_type=ctype_name,
@@ -344,6 +367,7 @@ def _extract_uia_raw_sync(
                         ),
                         enabled=bool(item.CachedIsEnabled),
                         is_offscreen=bool(item.CachedIsOffscreen),
+                        is_selected=is_sel,
                     )
                 )
             except Exception:

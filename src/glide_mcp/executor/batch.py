@@ -405,16 +405,32 @@ class BatchExecutor:
                     CheckpointType.TEXT_PRESENT,
                 ):
                     refreshed_win = self._foreground_fn()
-                    if refreshed_win is not None:
-                        current_snapshot = self._snapshot_fn(refreshed_win)
-                        element_map = {e.id: e for e in current_snapshot.elements}
-                    needle = (step.checkpoint_value or "").strip().lower()
-                    found = any(
-                        needle in (e.name or "").lower()
-                        or needle in (e.value or "").lower()
-                        or needle == e.id.lower()
-                        for e in (current_snapshot.elements if current_snapshot else [])
-                    )
+                    raw_needle = (step.checkpoint_value or "").strip()
+                    needle = raw_needle.lower()
+                    found = False
+                    # 1. Fast whole-window FindFirst(Name=...) check (not capped at top 80 items!)
+                    if (
+                        step.checkpoint == CheckpointType.ELEMENT_PRESENT
+                        and refreshed_win is not None
+                        and raw_needle
+                    ):
+                        try:
+                            found_bbox = self._relocate_fn(refreshed_win.hwnd, raw_needle, None)
+                            if found_bbox is not None:
+                                found = True
+                        except Exception:
+                            found = False
+                    # 2. Fallback to snapshot scan (supports substring / value / element_id match)
+                    if not found:
+                        if refreshed_win is not None:
+                            current_snapshot = self._snapshot_fn(refreshed_win)
+                            element_map = {e.id: e for e in current_snapshot.elements}
+                        found = any(
+                            needle in (e.name or "").lower()
+                            or needle in (e.value or "").lower()
+                            or needle == e.id.lower()
+                            for e in (current_snapshot.elements if current_snapshot else [])
+                        )
                     if not found:
                         checkpoint_ok = False
                         checkpoint_detail = (
