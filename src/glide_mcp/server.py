@@ -14,10 +14,12 @@ Behavior:
 
 from __future__ import annotations
 
+import asyncio
 import atexit
 import signal
 import subprocess
 import sys
+import time
 from typing import Any, Callable
 
 try:
@@ -141,6 +143,22 @@ class GlideSessionController:
         self._last_watched_key: tuple[int, str] | None = None
         self._auto_read_count: int = 0
         self._last_auto_read_title: str | None = None
+        # Track active MCP tool calls + last activity so if user forcibly cancels the agent
+        # during a thinking gap (when no tool is in flight), the orb auto-closes cleanly!
+        self._active_mcp_calls: int = 0
+        self._last_mcp_activity: float = 0.0
+        self._idle_close_seconds: float = 25.0
+
+    def _touch_mcp_activity(self) -> None:
+        self._last_mcp_activity = time.monotonic()
+
+    def _begin_mcp_call(self) -> None:
+        self._active_mcp_calls += 1
+        self._last_mcp_activity = time.monotonic()
+
+    def _end_mcp_call(self) -> None:
+        self._active_mcp_calls = max(0, self._active_mcp_calls - 1)
+        self._last_mcp_activity = time.monotonic()
 
     def _start_window_watcher(self) -> None:
         if self._watcher_running:
@@ -180,10 +198,18 @@ class GlideSessionController:
         return True
 
     def _window_watch_loop(self) -> None:
-        import time
-
         while self._watcher_running and self._session_active:
             try:
+                # Auto-close orphan orb if agent was forcibly cancelled during a thinking gap
+                # (only when Floating Bar was actually launched & no MCP tool has run for 25s)
+                if (
+                    self._bar_proc is not None
+                    and self._active_mcp_calls == 0
+                    and self._last_mcp_activity > 0.0
+                    and (time.monotonic() - self._last_mcp_activity) >= self._idle_close_seconds
+                ):
+                    self.end_session()
+                    break
                 self._poll_window_watcher_once()
             except Exception:
                 pass
@@ -370,6 +396,7 @@ class GlideSessionController:
         self.policy.set_mode(session_mode)
         self.memory.reset(mode=session_mode, goal=goal)
         self._session_active = True
+        self._last_mcp_activity = time.monotonic()
 
         ollama_info: dict[str, Any] = {"status": "disabled"}
         if (
@@ -548,6 +575,7 @@ class GlideSessionController:
         target_hwnd: int | None = None,
     ) -> dict[str, Any]:
         """Return compact rolling summary + pruned UI tree of the active on-screen window (no approval required)."""
+        self._touch_mcp_activity()
         pending = self.ipc.pop_prompt_nowait()
         if pending:
             self.memory.set_prompt(pending)
@@ -620,6 +648,84 @@ class GlideSessionController:
                 "tabs_read": self._auto_read_count,
                 "last_window": self._last_auto_read_title,
             },
+        }
+
+    async def wait_for_bar_prompt_async(self, timeout_seconds: float = 120.0) -> dict[str, Any]:
+        """Async cancellable version of `wait_for_bar_prompt`.
+
+        If the user forcibly stops/cancels agent execution in Antigravity while waiting,
+        FastMCP raises `asyncio.CancelledError` here -> we immediately call `end_session()`
+        so the Floating Orb disappears in <200ms!
+        """
+        self.input_locker.release_task_lock()
+        self.ipc.broadcast({"type": "task_state", "running": False})
+        if not self._session_active or self.policy.is_killed:
+            return {
+                "received": False,
+                "disconnected": True,
+                "reason": "Session is no longer active.",
+            }
+
+        self._begin_mcp_call()
+        self.ipc.set_agent_waiting(+1)
+        deadline = time.monotonic() + max(0.1, min(timeout_seconds, 300.0))
+        prompt: str | None = None
+        try:
+            while time.monotonic() < deadline:
+                if not self._session_active or self.policy.is_killed:
+                    return {
+                        "received": False,
+                        "disconnected": True,
+                        "reason": "Session is no longer active.",
+                    }
+                prompt = self.ipc.pop_prompt_nowait()
+                if prompt is not None:
+                    break
+                await asyncio.sleep(0.12)
+        except asyncio.CancelledError:
+            # User clicked Stop ("User cancelled agent execution") -> close orb & disconnect immediately!
+            self.end_session()
+            raise
+        finally:
+            self.ipc.set_agent_waiting(-1)
+            self._end_mcp_call()
+
+        if prompt is None:
+            return {
+                "received": False,
+                "disconnected": False,
+                "session_active": self._session_active,
+                "reason": "Still connected (no new orb command yet). Call wait_for_bar_prompt again to stay connected.",
+                "rolling_summary": self.memory.build_summary().summary_text,
+            }
+
+        if self.ipc.is_disconnect_signal(prompt) or prompt.strip().lower() in (
+            "disconnect",
+            "disconnect glidex",
+            "stop glidex",
+            "end session",
+            "exit glidex",
+        ):
+            self.end_session()
+            return {
+                "received": True,
+                "disconnected": True,
+                "prompt": "" if self.ipc.is_disconnect_signal(prompt) else prompt,
+                "reason": "User requested disconnect — glideX session ended cleanly.",
+            }
+
+        if self.policy.is_paused:
+            self.policy.resume_from_pause()
+        self.memory.set_prompt(prompt)
+        if self.policy.mode == SessionMode.ACT:
+            self.input_locker.acquire_task_lock()
+            self.ipc.broadcast({"type": "task_state", "running": True})
+        state = self.get_session_state(include_ui_tree=True)
+        return {
+            "received": True,
+            "disconnected": False,
+            "prompt": prompt,
+            "state": state,
         }
 
     def wait_for_bar_prompt(self, timeout_seconds: float = 120.0) -> dict[str, Any]:
@@ -728,6 +834,7 @@ class GlideSessionController:
 
     def send_bar_reply(self, message: str) -> dict[str, Any]:
         """Display a concise reply/status card directly beneath the Floating Bar and release task input lock."""
+        self._touch_mcp_activity()
         self.input_locker.release_task_lock()
         self.ipc.broadcast({"type": "task_state", "running": False})
         self.ipc.broadcast({"type": "show_reply", "message": message})
@@ -795,6 +902,7 @@ class GlideSessionController:
     ) -> dict[str, Any]:
         """Hybrid on-demand compressed JPEG screenshot (ONLY call when UIA is sparse, visual
         verification is needed, or a pre-click occlusion/popup aborted a batch)."""
+        self._touch_mcp_activity()
         if self.input_locker.is_task_locked:
             self.input_locker.heartbeat()
         target_win = self._resolve_active_window()
@@ -988,11 +1096,12 @@ def get_session_state(
 
 
 @mcp.tool()
-def wait_for_bar_prompt(timeout_seconds: float = 120.0) -> dict[str, Any]:
+async def wait_for_bar_prompt(timeout_seconds: float = 120.0) -> dict[str, Any]:
     """Stay connected and listen for the next command typed in the glideX circular orb (up to 300s).
     If `disconnected` is False and `received` is False, call again to stay connected until the user
-    explicitly says disconnect / stop glideX or closes the orb."""
-    return _controller.wait_for_bar_prompt(timeout_seconds=timeout_seconds)
+    explicitly says disconnect / stop glideX or closes the orb. Automatically closes the orb if
+    the user forcibly stops agent execution."""
+    return await _controller.wait_for_bar_prompt_async(timeout_seconds=timeout_seconds)
 
 
 @mcp.tool()
@@ -1017,7 +1126,7 @@ def send_bar_reply(message: str) -> dict[str, Any]:
 
 
 @mcp.tool()
-def run_action_batch(
+async def run_action_batch(
     actions: list[dict[str, Any]],
     stop_on_failure: bool = True,
     save_as_skill: str = "",
@@ -1032,12 +1141,21 @@ def run_action_batch(
     Set skip_post_snapshot=True on intermediate batches to shave ~200-700ms per batch.
     Actions: move, click, double_click, right_click, type_text, hotkey (e.g. ['win'], ['enter'],
     ['ctrl','l']), scroll, focus, wait. Optionally pass save_as_skill='...' to cache macros."""
-    return _controller.run_action_batch(
-        actions=actions,
-        stop_on_failure=stop_on_failure,
-        save_as_skill=save_as_skill,
-        skip_post_snapshot=skip_post_snapshot,
-    )
+    _controller._begin_mcp_call()
+    try:
+        return await asyncio.to_thread(
+            _controller.run_action_batch,
+            actions=actions,
+            stop_on_failure=stop_on_failure,
+            save_as_skill=save_as_skill,
+            skip_post_snapshot=skip_post_snapshot,
+        )
+    except asyncio.CancelledError:
+        _controller.policy.trigger_kill_switch("Agent execution cancelled by user")
+        _controller.end_session()
+        raise
+    finally:
+        _controller._end_mcp_call()
 
 
 @mcp.tool()

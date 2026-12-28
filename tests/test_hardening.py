@@ -734,6 +734,31 @@ def test_ipc_client_triggers_on_disconnect_when_server_stops():
         srv.stop()
 
 
+def test_wait_for_bar_prompt_async_closes_session_on_cancel():
+    """Forcibly cancelling wait_for_bar_prompt (Antigravity Stop button) must call end_session immediately."""
+    import asyncio
+    from glide_mcp.config import GlideConfig
+    from glide_mcp.server import GlideSessionController
+
+    cfg = GlideConfig(auto_launch_bar=False, auto_start_ollama=False)
+    ctrl = GlideSessionController(config=cfg)
+    ctrl.start_session(mode="act", goal="Cancel test", include_initial_state=False)
+    assert ctrl.is_active is True
+
+    async def _run():
+        task = asyncio.create_task(ctrl.wait_for_bar_prompt_async(timeout_seconds=30.0))
+        await asyncio.sleep(0.15)
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+
+    asyncio.run(_run())
+    assert ctrl.is_active is False
+
+
+
 
 
 

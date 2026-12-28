@@ -191,6 +191,11 @@ class LocalIPCServer:
                     self._clients.remove(conn)
         return sent
 
+    def set_agent_waiting(self, delta: int) -> None:
+        """Increment (+1) or decrement (-1) the count of async MCP agents listening for orb prompts."""
+        with self._clients_lock:
+            self._waiting_agents = max(0, self._waiting_agents + delta)
+
     def wait_for_prompt(self, timeout: float = 120.0) -> str | None:
         """Block until the user submits a prompt from the Floating Bar or disconnects."""
         with self._clients_lock:
