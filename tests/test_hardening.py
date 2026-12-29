@@ -780,7 +780,7 @@ def test_teach_mode_filters_browser_extensions_extracts_url_and_allows_scroll_cl
     parsed = parse_html_summary("<html><head><title>Demo Site</title></head><body><h1>Welcome</h1><a href='/docs'>Docs</a></body></html>", "https://example.com")
     assert parsed["ok"] is True
     assert parsed["title"] == "Demo Site"
-    assert "Welcome" in parsed["headings"]
+    assert "H1: Welcome" in parsed["headings"]
     assert "Docs" in parsed["key_links"]
     assert is_url_safe_to_fetch("https://web.whatsapp.com")[0] is False
     assert is_url_safe_to_fetch("http://127.0.0.1:8080")[0] is False
@@ -873,6 +873,30 @@ def test_scroll_batch_auto_clears_stale_teach_overlay_and_show_teach_unlocks_inp
         assert any(m.get("type") == "clear_teach_overlay" for m in broadcasts)
     finally:
         ctrl.end_session()
+
+
+def test_act_mode_suggests_teach_mode_for_analyze_and_teach_prompts():
+    """Teaching/analysis prompts in ACT mode trigger a helpful Teach Mode tip, while action prompts do not."""
+    from glide_mcp.perception.web_reader import parse_html_summary
+    from glide_mcp.server import is_teach_or_analyze_prompt
+
+    assert is_teach_or_analyze_prompt("Teach me how to use this website") is True
+    assert is_teach_or_analyze_prompt("Analyze this page and tell me everything about it") is True
+    assert is_teach_or_analyze_prompt("Explain what this app does") is True
+    assert is_teach_or_analyze_prompt("Open Excel and create a budget sheet") is False
+    assert is_teach_or_analyze_prompt("Click Save and close Notepad") is False
+
+    # Rich Teach HTML parser extracts headings with levels, buttons/CTAs, and form inputs
+    html = (
+        "<html><head><title>Analyzer</title><meta name='description' content='Slide auditor'></head>"
+        "<body><h1>Hero</h1><h2>Features</h2><button>Check my deck</button>"
+        "<input type='number' placeholder='Time limit'/></body></html>"
+    )
+    parsed = parse_html_summary(html, "https://example.com")
+    assert "H1: Hero" in parsed["headings"]
+    assert "Check my deck" in parsed["buttons_and_ctas"]
+    assert any("Time limit" in inp for inp in parsed["forms_and_inputs"])
+
 
 
 

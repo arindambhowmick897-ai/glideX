@@ -28,11 +28,15 @@ class _CompactHTMLParser(HTMLParser):
         self._cur_tag = ""
         self._in_title = False
         self._in_heading = False
+        self._heading_tag = ""
         self._in_link = False
+        self._in_button = False
         self.title = ""
         self.description = ""
         self.headings: list[str] = []
         self.nav_links: list[str] = []
+        self.buttons: list[str] = []
+        self.inputs: list[str] = []
         self.text_parts: list[str] = []
         self._buf: list[str] = []
 
@@ -51,13 +55,29 @@ class _CompactHTMLParser(HTMLParser):
         elif t == "meta" and attr_map.get("name", "").lower() == "description":
             desc = " ".join(attr_map.get("content", "").split())
             if desc and not self.description:
-                self.description = desc[:240]
+                self.description = desc[:280]
         elif t in ("h1", "h2", "h3"):
             self._in_heading = True
+            self._heading_tag = t.upper()
             self._buf.clear()
         elif t == "a":
             self._in_link = True
             self._buf.clear()
+        elif t == "button" or attr_map.get("role", "").lower() == "button":
+            self._in_button = True
+            self._buf.clear()
+        elif t in ("input", "select", "textarea"):
+            itype = attr_map.get("type", t).lower()
+            if itype != "hidden":
+                label = (
+                    attr_map.get("aria-label")
+                    or attr_map.get("placeholder")
+                    or attr_map.get("name")
+                    or itype
+                ).strip()
+                desc = f"{itype}:{label[:50]}" if label else itype
+                if desc not in self.inputs and len(self.inputs) < 16:
+                    self.inputs.append(desc)
 
     def handle_endtag(self, tag: str) -> None:
         t = tag.lower()
@@ -71,14 +91,20 @@ class _CompactHTMLParser(HTMLParser):
             self.title = " ".join("".join(self._buf).split())[:160]
         elif t in ("h1", "h2", "h3") and self._in_heading:
             self._in_heading = False
-            h = " ".join("".join(self._buf).split())[:100]
-            if h and h not in self.headings and len(self.headings) < 12:
-                self.headings.append(h)
+            h = " ".join("".join(self._buf).split())[:110]
+            tagged = f"{self._heading_tag}: {h}" if h else ""
+            if tagged and tagged not in self.headings and len(self.headings) < 20:
+                self.headings.append(tagged)
         elif t == "a" and self._in_link:
             self._in_link = False
-            lbl = " ".join("".join(self._buf).split())[:50]
-            if lbl and len(lbl) >= 2 and lbl not in self.nav_links and len(self.nav_links) < 18:
+            lbl = " ".join("".join(self._buf).split())[:55]
+            if lbl and len(lbl) >= 2 and lbl not in self.nav_links and len(self.nav_links) < 22:
                 self.nav_links.append(lbl)
+        elif (t == "button" or self._in_button) and self._in_button:
+            self._in_button = False
+            lbl = " ".join("".join(self._buf).split())[:60]
+            if lbl and len(lbl) >= 2 and lbl not in self.buttons and len(self.buttons) < 18:
+                self.buttons.append(lbl)
 
     def handle_data(self, data: str) -> None:
         if self._skip_depth > 0:
@@ -86,9 +112,9 @@ class _CompactHTMLParser(HTMLParser):
         cleaned = " ".join(data.split())
         if not cleaned:
             return
-        if self._in_title or self._in_heading or self._in_link:
+        if self._in_title or self._in_heading or self._in_link or self._in_button:
             self._buf.append(cleaned)
-        if len(self.text_parts) < 80:
+        if len(self.text_parts) < 220:
             self.text_parts.append(cleaned)
 
 
@@ -136,16 +162,18 @@ def is_url_safe_to_fetch(url: str) -> tuple[bool, str]:
 
 
 def parse_html_summary(html_text: str, url: str) -> dict[str, Any]:
-    """Extract compact structured site overview from raw HTML."""
+    """Extract rich structured site overview (headings, CTAs, forms, full excerpt) from raw HTML."""
     parser = _CompactHTMLParser()
-    parser.feed(html_text[:180_000])
-    body_preview = " ".join(parser.text_parts)[:1200]
+    parser.feed(html_text[:260_000])
+    body_preview = " ".join(parser.text_parts)[:3200]
     return {
         "ok": True,
         "url": url,
         "title": parser.title,
         "description": parser.description,
         "headings": parser.headings,
+        "buttons_and_ctas": parser.buttons,
+        "forms_and_inputs": parser.inputs,
         "key_links": parser.nav_links,
         "summary_excerpt": body_preview,
     }

@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import atexit
+import re
 import signal
 import subprocess
 import sys
@@ -66,6 +67,23 @@ from glide_mcp.perception.windows import (
     list_visible_windows,
 )
 from glide_mcp.security import SecurityPolicyEngine
+
+
+_TEACH_INTENT_RE = re.compile(
+    r"\b("
+    r"teach|explain|analy[sz]e|analysis|walk\s+me\s+through|guide\s+me|"
+    r"how\s+(?:do|does|to)\s+(?:i\s+)?(?:use|work|make|create|set\s*up)|"
+    r"what\s+(?:does|is)\s+(?:this|the)\s+(?:site|website|page|app|tool|button)|"
+    r"tell\s+me\s+(?:everything\s+)?about|show\s+me\s+(?:with\s+arrows|how|what)|"
+    r"inspect\s+(?:this|the)\s+(?:page|site|website|app)|overview\s+of\s+(?:this|the)"
+    r")\b",
+    flags=re.IGNORECASE,
+)
+
+
+def is_teach_or_analyze_prompt(prompt: str) -> bool:
+    """Detect when a user asks to teach, explain, or deeply analyze a website/app."""
+    return bool(_TEACH_INTENT_RE.search((prompt or "").strip()))
 
 
 class GlideSessionController:
@@ -739,7 +757,14 @@ class GlideSessionController:
         if self.policy.is_paused:
             self.policy.resume_from_pause()
         self.memory.set_prompt(prompt)
+        mode_suggestion: str | None = None
         if self.policy.mode == SessionMode.ACT:
+            if is_teach_or_analyze_prompt(prompt):
+                mode_suggestion = (
+                    "Tip: Switch glideX to TEACH mode for deeper page analysis, full-page scan, "
+                    "webpage-only filtering & guided tech-purple pointer arrows!"
+                )
+                self.ipc.broadcast({"type": "show_reply", "message": mode_suggestion})
             self.input_locker.acquire_task_lock()
             self.ipc.broadcast({"type": "task_state", "running": True})
         state = self.get_session_state(include_ui_tree=True)
@@ -750,13 +775,21 @@ class GlideSessionController:
             "prompt": prompt,
             "state": state,
         }
+        if mode_suggestion:
+            resp["mode_suggestion"] = mode_suggestion
         if self.policy.mode == SessionMode.TEACH:
+            page_url = str(state.get("page_url") or "").strip()
+            if page_url:
+                bg = _fetch_page_summary_impl(page_url)
+                if bg.get("ok"):
+                    resp["teach_context"] = bg
             resp["mode_note"] = (
-                "TEACH mode is active (user-selected). Continue working in TEACH mode — "
-                "call `scan_page_for_teach()` first to visibly scroll through the entire website/app "
-                "and inspect every section, button, and feature from top to bottom, then deliver a "
-                "detailed walkthrough via `show_teach_overlay()`. Do NOT switch to ACT mode until "
-                "the user changes mode themselves."
+                "TEACH mode is active (user-selected). Think deeply and act as an expert product "
+                "guide — call `scan_page_for_teach()` first to visibly scroll through the entire "
+                "website/app and inspect every section, button, form, and feature from top to bottom, "
+                "synthesize WHAT it does, HOW the workflow works, WHY key options matter, and "
+                "practical pro-tips, then deliver a rich guided walkthrough via `show_teach_overlay()`. "
+                "Do NOT switch to ACT mode until the user changes mode themselves."
             )
         return resp
 
@@ -1285,12 +1318,13 @@ mcp = FastMCP(
         "`locate_visual_element()` first (0 cloud vision tokens, ~180-450ms locally). On CPU-only "
         "PCs, ONLY call `capture_screen()` when UIA has <3 elements, a visual question is asked, "
         "or a pre-click occlusion/popup aborts a batch.\n"
-        "6. INTERACTIVE TEACH MODE (WEBSITES & SOFTWARE): When teaching a website or desktop app:\n"
+        "6. DEEP INTERACTIVE TEACH MODE (WEBSITES & SOFTWARE): When teaching or analyzing:\n"
+        "   - SMART MODE HINT: If `mode_suggestion` is present (user asked a Teach/Analyze prompt while in ACT mode), briefly remind them to switch to TEACH mode for deeper full-page analysis & guided tech-purple pointer arrows.\n"
         "   - USER-CONTROLLED MODE LOCK (CRITICAL): When the user submits a prompt in TEACH mode (`mode == 'teach'`), CONTINUE working in TEACH mode for that prompt and all follow-ups. NEVER switch to ACT mode or call `start_session(mode='act')` on your own — ONLY change mode when the user explicitly switches it themselves.\n"
-        "   - FULL-PAGE SCROLL & INSPECTION IN TEACH MODE (CRITICAL): Never stop at just the first viewport! When teaching or explaining a website or scrollable app in Teach Mode, ALWAYS call `scan_page_for_teach()` first so glideX visibly scrolls through the entire page top-to-bottom, inspects every section/button/form/feature, and returns to the top — then give a complete, detailed walkthrough covering everything on the page.\n"
+        "   - DEEP THINKING & FULL-PAGE INSPECTION (CRITICAL): Think deeply and act as an expert product guide — don't just read button labels aloud! Always call `scan_page_for_teach()` first (and use the auto-attached `teach_context`) so glideX visibly scrolls through the entire page top-to-bottom, inspects every section/button/form/feature, and returns to the top. Synthesize WHAT the site/app is for, HOW the workflow works end-to-end, WHY key options/presets matter, technical/privacy details, and practical pro-tips.\n"
         "   - NEVER mention unrelated browser extensions, bookmarks, or browser toolbar chrome — focus ONLY on the website/app content itself.\n"
         "   - You CAN also scroll (`scroll`) and safely click (`click`) live on screen via `run_action_batch` in Teach Mode to explore tabs/menus/sections, and take on-demand `capture_screen()` when visual layout helps.\n"
-        "   - Pass `element_id` (or `target_name` for below-the-fold controls — glideX auto-scrolls to them on Prev/Next!) for each step in `show_teach_overlay(steps=[...])` so the sleek animated pointer arrow points directly at each button and explains what it does.\n"
+        "   - Pass `element_id` (or `target_name` for below-the-fold controls — glideX auto-scrolls to them on Prev/Next!) + a clear, insightful `instruction` for each step in `show_teach_overlay(steps=[...])` so the tech-purple animated pointer arrow points directly at each control.\n"
         "7. 100% LIVE ON-SCREEN EXECUTION ONLY: NEVER create Excel sheets, Word documents, "
         "organize/move files, or perform ANY user task silently in the background with scripts, "
         "Python libraries, or shell commands. ALWAYS open the real Windows app visibly on screen "
