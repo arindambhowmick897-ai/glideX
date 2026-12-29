@@ -660,3 +660,134 @@ def test_63_local_llm_json_mode_plans_clean_steps() -> None:
     assert len(steps) == 1
     assert steps[0].action == ActionType.CLICK
     assert steps[0].element_id == "e1"
+
+
+def test_64_teach_mode_persists_until_user_changes_mode() -> None:
+    import threading
+
+    ctrl, _win, _driver = _make_controller()
+    try:
+        ctrl.start_session(mode="act", include_initial_state=False)
+        bar_client = LocalIPCClient("127.0.0.1", ctrl.ipc.port, ctrl.ipc.token)
+        assert bar_client.connect() is True
+
+        # User submits a prompt while in TEACH mode -> server syncs & locks TEACH mode
+        res_box: dict = {}
+        t = threading.Thread(
+            target=lambda: res_box.__setitem__("res", ctrl.wait_for_bar_prompt(timeout_seconds=2.0))
+        )
+        t.start()
+        time.sleep(0.05)
+        bar_client.send({"type": "user_prompt", "text": "teach me this page", "mode": "teach"})
+        t.join(timeout=2.0)
+
+        got = res_box["res"]
+        assert got["received"] is True
+        assert got["mode"] == "teach"
+        assert got["state"]["mode"] == "teach"
+        assert "mode_note" in got
+        assert ctrl.policy.mode == SessionMode.TEACH
+
+        # Calling start_session(mode="act") while session is active must NOT override user's TEACH mode
+        restarted = ctrl.start_session(mode="act", include_initial_state=False)
+        assert restarted["mode"] == "teach"
+        assert ctrl.policy.mode == SessionMode.TEACH
+
+        # Only when the user explicitly switches mode in the orb does it change to ACT
+        bar_client.send({"type": "mode_changed", "mode": "act"})
+        deadline = time.monotonic() + 1.0
+        while ctrl.policy.mode != SessionMode.ACT and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ctrl.policy.mode == SessionMode.ACT
+
+        bar_client.close()
+    finally:
+        ctrl.end_session()
+
+
+def test_65_floating_bar_ignores_server_mode_override_after_user_toggle() -> None:
+    _get_qapp()
+    bar = GlideFloatingBar(initial_mode=SessionMode.ACT)
+    try:
+        # User manually switches to TEACH mode
+        bar.toggle_mode()
+        assert bar.mode == SessionMode.TEACH
+
+        # Server broadcasts session_update with mode="act" -> MUST NOT override user's choice!
+        bar._handle_ipc_message({"type": "session_update", "mode": "act"})
+        assert bar.mode == SessionMode.TEACH
+    finally:
+        bar.close()
+
+
+def test_66_scan_page_for_teach_scrolls_deduplicates_and_returns_to_top() -> None:
+    from glide_mcp.models import BoundingBox, UIElement, UISnapshot, WindowInfo
+
+    win = WindowInfo(
+        hwnd=999,
+        title="Demo Web App - Edge",
+        process_name="msedge.exe",
+        rect=BoundingBox(left=0, top=0, right=1280, bottom=800),
+    )
+
+    pages = [
+        [
+            UIElement(id="e1", role="Text", name="Hero Title", bbox=BoundingBox(left=100, top=100, right=400, bottom=140)),
+            UIElement(id="e2", role="Button", name="Get Started", bbox=BoundingBox(left=100, top=200, right=240, bottom=240)),
+        ],
+        [
+            UIElement(id="e1", role="Text", name="Features Section", bbox=BoundingBox(left=100, top=100, right=400, bottom=140)),
+            UIElement(id="e2", role="Link", name="Pricing", bbox=BoundingBox(left=100, top=200, right=240, bottom=240)),
+        ],
+        [
+            UIElement(id="e1", role="Text", name="Footer Privacy", bbox=BoundingBox(left=100, top=100, right=400, bottom=140)),
+            UIElement(id="e2", role="Link", name="GitHub", bbox=BoundingBox(left=100, top=200, right=240, bottom=240)),
+        ],
+    ]
+    scroll_pos = {"idx": 0}
+
+    class _ScrollDriver:
+        def __init__(self) -> None:
+            self.scrolls: list[int] = []
+
+        def move(self, x: int, y: int) -> None: ...
+        def click(self, x: int, y: int, double: bool = False, right: bool = False) -> None: ...
+        def type_text(self, text: str) -> None: ...
+        def hotkey(self, keys: list[str]) -> None: ...
+        def focus(self, hwnd: int) -> bool:
+            return True
+
+        def scroll(self, x: int, y: int, delta: int) -> None:
+            self.scrolls.append(delta)
+            if delta < 0:
+                scroll_pos["idx"] = min(len(pages) - 1, scroll_pos["idx"] + 1)
+            else:
+                scroll_pos["idx"] = max(0, scroll_pos["idx"] - 1)
+
+    driver = _ScrollDriver()
+    cfg = GlideConfig(auto_launch_bar=False, auto_start_ollama=False)
+    ctrl = GlideSessionController(
+        config=cfg,
+        driver=driver,
+        window_lookup_fn=lambda _h: win,
+        window_list_fn=lambda: [win],
+        foreground_fn=lambda: win,
+        snapshot_fn=lambda w: UISnapshot(window=w, elements=list(pages[scroll_pos["idx"]])),
+    )
+    try:
+        ctrl.start_session(mode="teach", include_initial_state=False)
+        res = ctrl.scan_page_for_teach(max_scrolls=6, scroll_delta=-6, return_to_top=True)
+        assert res["ok"] is True
+        assert res["mode"] == "teach"
+        assert ctrl.policy.mode == SessionMode.TEACH
+        assert res["returned_to_top"] is True
+        assert scroll_pos["idx"] == 0
+        assert res["total_unique_items"] == 6
+        names = [c["name"] for c in res["interactive_controls"]]
+        assert "Get Started" in names
+        assert "Pricing" in names
+        assert "GitHub" in names
+        # Stopped early once bottom was reached (2 scrolls down to page 2 + 1 confirming bottom = 3, < max_scrolls=6)
+        assert res["scrolls_performed"] == 3
+    finally:
+        ctrl.end_session()

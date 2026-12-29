@@ -462,9 +462,10 @@ class TeachOverlayWindow(QWidget):
             if step.bbox is None:
                 continue
 
-            cyan = QColor("#67E8F9")
-            sky = QColor(step.accent_color or "#38BDF8")
-            indigo = QColor("#6366F1")
+            # Subtle tech-purple palette (crisp Linear / Raycast tech theme, readable on light & dark sites)
+            lavender = QColor("#C084FC")
+            purple = QColor("#9333EA")
+            violet = QColor("#6D28D9")
 
             local_rect = QRectF(
                 (step.bbox.left / dpr) - origin.x(),
@@ -476,45 +477,47 @@ class TeachOverlayWindow(QWidget):
             if local_rect.isEmpty():
                 continue
 
-            # 1. Soft luminous focus halo around buttons/inputs (skip giant container boxes >280x90
-            # so large dropzones/cards never get a distracting oversized frame!)
+            # 1. Subtle tech-purple focus halo around buttons/inputs (skip giant container boxes >280x90)
             if local_rect.width() <= 280.0 and local_rect.height() <= 90.0:
                 halo_rect = local_rect.adjusted(-3.0, -3.0, 3.0, 3.0)
-                outer_halo = QColor(sky)
-                outer_halo.setAlpha(42)
+                outer_halo = QColor(purple)
+                outer_halo.setAlpha(55)
                 painter.setBrush(Qt.BrushStyle.NoBrush)
-                painter.setPen(QPen(outer_halo, 5.0))
+                painter.setPen(QPen(outer_halo, 5.5))
                 painter.drawRoundedRect(halo_rect, 8.0, 8.0)
 
                 ring_grad = QLinearGradient(halo_rect.topLeft(), halo_rect.bottomRight())
-                ring_grad.setColorAt(0.0, cyan)
-                ring_grad.setColorAt(0.55, sky)
-                ring_grad.setColorAt(1.0, indigo)
-                painter.setPen(QPen(QBrush(ring_grad), 1.6))
+                ring_grad.setColorAt(0.0, lavender)
+                ring_grad.setColorAt(0.55, purple)
+                ring_grad.setColorAt(1.0, violet)
+                painter.setPen(QPen(QBrush(ring_grad), 1.8))
                 painter.drawRoundedRect(halo_rect, 8.0, 8.0)
 
-            # Measure typography for the frosted glass callout card
+            # Measure typography generously so body text NEVER clips or collides with the bottom hint
             title_text = (step.title or f"Step {step.step_number}").strip()
             body_text = (step.instruction or "").strip()
             title_font = QFont("Segoe UI", 9.5, QFont.Weight.DemiBold)
-            body_font = QFont("Segoe UI", 8.5)
+            body_font = QFont("Segoe UI", 8.8)
             hint_font = QFont("Segoe UI", 7.2)
             fm_t = QFontMetrics(title_font)
             fm_b = QFontMetrics(body_font)
 
-            max_text_w = 268.0
+            max_text_w = 320.0
             t_w = min(max_text_w, float(fm_t.horizontalAdvance(title_text)))
             b_w = min(max_text_w, float(fm_b.horizontalAdvance(body_text))) if body_text else 0.0
-            content_w = max(156.0, t_w, b_w)
-            card_w = content_w + 56.0
+            content_w = max(180.0, t_w, b_w)
+            card_w = content_w + 58.0
 
-            body_rect_calc = fm_b.boundingRect(
-                QRect(0, 0, int(content_w), 200),
-                Qt.TextFlag.TextWordWrap,
-                body_text,
-            )
-            body_h = min(66.0, float(body_rect_calc.height())) if body_text else 0.0
-            card_h = max(52.0, 24.0 + body_h + 22.0)
+            if body_text:
+                body_rect_calc = fm_b.boundingRect(
+                    QRect(0, 0, int(content_w), 800),
+                    Qt.TextFlag.TextWordWrap,
+                    body_text,
+                )
+                body_h = min(220.0, float(body_rect_calc.height()) + 10.0)
+            else:
+                body_h = 0.0
+            card_h = max(58.0, 34.0 + body_h + 24.0)
             arrow_len = 52.0
 
             base_tip, base_tail, card_rect, side = self._choose_anchor_and_direction(
@@ -531,27 +534,27 @@ class TeachOverlayWindow(QWidget):
             tip = QPointF(base_tip.x() + ux * shift, base_tip.y() + uy * shift)
             tail = QPointF(base_tail.x() + ux * (shift * 0.45), base_tail.y() + uy * (shift * 0.45))
 
-            # 2. Gentle sonar ripple right at the exact target anchor point
+            # 2. Tech-purple sonar ripple right at the exact target anchor point
             anchor = QPointF(base_tip.x() + ux * 3.0, base_tip.y() + uy * 3.0)
             ripple_r = 6.0 + ripple * 16.0
-            ripple_col = QColor(cyan)
-            ripple_col.setAlpha(max(0, int((1.0 - ripple) * 145)))
+            ripple_col = QColor(purple)
+            ripple_col.setAlpha(max(0, int((1.0 - ripple) * 175)))
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(ripple_col, 1.8))
+            painter.setPen(QPen(ripple_col, 2.0))
             painter.drawEllipse(anchor, ripple_r, ripple_r)
 
-            dot_grad = QRadialGradient(anchor, 9.0)
-            c0 = QColor(cyan)
-            c0.setAlpha(235)
-            c1 = QColor(sky)
+            dot_grad = QRadialGradient(anchor, 9.5)
+            c0 = QColor(lavender)
+            c0.setAlpha(245)
+            c1 = QColor(purple)
             c1.setAlpha(0)
             dot_grad.setColorAt(0.0, c0)
             dot_grad.setColorAt(1.0, c1)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(dot_grad))
-            painter.drawEllipse(anchor, 9.0, 9.0)
+            painter.drawEllipse(anchor, 9.5, 9.5)
 
-            # 3. Sculpted curved cubic-Bezier pointer arrow (cyan -> sky -> indigo)
+            # 3. Sculpted curved cubic-Bezier pointer arrow (violet -> purple -> lavender)
             mid_x = (tail.x() + tip.x()) * 0.5
             mid_y = (tail.y() + tip.y()) * 0.5
             curve_lift = -10.0 if side in ("left", "right") else 0.0
@@ -559,15 +562,14 @@ class TeachOverlayWindow(QWidget):
             ctrl1 = QPointF(mid_x + curve_side * 0.6, tail.y() + curve_lift * 0.35)
             ctrl2 = QPointF(mid_x - curve_side * 0.2, tip.y() + curve_lift * 0.15)
 
-            # Tangent direction at the tip for an accurately angled sculpted arrowhead
             tdx = tip.x() - ctrl2.x()
             tdy = tip.y() - ctrl2.y()
             tdist = max(1.0, math.hypot(tdx, tdy))
             tux, tuy = tdx / tdist, tdy / tdist
             tpx, tpy = -tuy, tux
 
-            head_len = 15.0
-            head_half_w = 7.2
+            head_len = 15.5
+            head_half_w = 7.4
             shaft_end = QPointF(tip.x() - tux * (head_len * 0.78), tip.y() - tuy * (head_len * 0.78))
 
             shaft_path = QPainterPath(tail)
@@ -582,34 +584,32 @@ class TeachOverlayWindow(QWidget):
                 ]
             )
 
-            # Soft ambient drop shadow under curved arrow
+            # Crisp dark drop-shadow + subtle purple aura around arrow for contrast on light & dark pages
             painter.save()
-            painter.translate(0.0, 3.0)
+            painter.translate(0.0, 2.5)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QColor(0, 0, 0, 110), 5.2, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(QColor(12, 8, 26, 130), 5.8, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawPath(shaft_path)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QBrush(QColor(0, 0, 0, 110)))
+            painter.setBrush(QBrush(QColor(12, 8, 26, 130)))
             painter.drawPolygon(arrow_head)
             painter.restore()
 
-            # Main luminous gradient shaft & sculpted head
             arrow_grad = QLinearGradient(tail, tip)
-            arrow_grad.setColorAt(0.0, indigo)
-            arrow_grad.setColorAt(0.55, sky)
-            arrow_grad.setColorAt(1.0, cyan)
+            arrow_grad.setColorAt(0.0, violet)
+            arrow_grad.setColorAt(0.55, purple)
+            arrow_grad.setColorAt(1.0, lavender)
             painter.setBrush(Qt.BrushStyle.NoBrush)
-            painter.setPen(QPen(QBrush(arrow_grad), 3.4, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+            painter.setPen(QPen(QBrush(arrow_grad), 3.6, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
             painter.drawPath(shaft_path)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(arrow_grad))
             painter.drawPolygon(arrow_head)
 
-            # 4. Editorial obsidian frosted-glass callout card with elevation shadow & hairline sheen
+            # 4. Sleek dark obsidian-violet tech callout card with subtle purple rim glow
             card_shifted = card_rect.translated(ux * (-slide_offset * 0.4), uy * (-slide_offset * 0.4))
 
-            # 3-layer soft elevation shadow
-            for spread, dy_sh, alpha in ((10.0, 5.0, 22), (5.0, 3.0, 40), (2.0, 1.5, 58)):
+            for spread, dy_sh, alpha in ((12.0, 5.0, 24), (6.0, 3.0, 44), (2.5, 1.5, 62)):
                 sh_path = QPainterPath()
                 sh_path.addRoundedRect(
                     card_shifted.adjusted(-spread / 2, dy_sh, spread / 2, dy_sh + spread / 2),
@@ -617,34 +617,34 @@ class TeachOverlayWindow(QWidget):
                     14.0,
                 )
                 painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QBrush(QColor(0, 0, 0, alpha)))
+                painter.setBrush(QBrush(QColor(8, 5, 18, alpha)))
                 painter.drawPath(sh_path)
 
             card_path = QPainterPath()
             card_path.addRoundedRect(card_shifted, 13.0, 13.0)
             card_bg = QLinearGradient(card_shifted.topLeft(), card_shifted.bottomRight())
-            card_bg.setColorAt(0.0, QColor(22, 25, 34, 245))
-            card_bg.setColorAt(1.0, QColor(14, 16, 22, 245))
+            card_bg.setColorAt(0.0, QColor(20, 16, 32, 248))
+            card_bg.setColorAt(1.0, QColor(12, 10, 20, 248))
             painter.setBrush(QBrush(card_bg))
 
             border_grad = QLinearGradient(card_shifted.topLeft(), card_shifted.bottomRight())
-            b0 = QColor(cyan)
-            b0.setAlpha(155)
-            b1 = QColor(indigo)
-            b1.setAlpha(120)
+            b0 = QColor(lavender)
+            b0.setAlpha(185)
+            b1 = QColor(violet)
+            b1.setAlpha(165)
             border_grad.setColorAt(0.0, b0)
             border_grad.setColorAt(1.0, b1)
-            painter.setPen(QPen(QBrush(border_grad), 1.15))
+            painter.setPen(QPen(QBrush(border_grad), 1.35))
             painter.drawPath(card_path)
 
-            # Subtle top-edge inner glass highlight
-            painter.setPen(QPen(QColor(255, 255, 255, 26), 1.0))
+            # Subtle top-edge purple-glass specular sheen
+            painter.setPen(QPen(QColor(192, 132, 252, 48), 1.0))
             painter.drawLine(
                 QPointF(card_shifted.left() + 14.0, card_shifted.top() + 1.2),
                 QPointF(card_shifted.right() - 14.0, card_shifted.top() + 1.2),
             )
 
-            # Glowing gradient step-number badge
+            # Tech-purple gradient step-number badge
             badge_d = 25.0
             badge_rect = QRectF(
                 card_shifted.left() + 12.0,
@@ -653,40 +653,40 @@ class TeachOverlayWindow(QWidget):
                 badge_d,
             )
             badge_grad = QLinearGradient(badge_rect.topLeft(), badge_rect.bottomRight())
-            badge_grad.setColorAt(0.0, cyan)
-            badge_grad.setColorAt(1.0, indigo)
+            badge_grad.setColorAt(0.0, lavender)
+            badge_grad.setColorAt(1.0, violet)
             painter.setPen(Qt.PenStyle.NoPen)
             painter.setBrush(QBrush(badge_grad))
             painter.drawEllipse(badge_rect)
 
             badge_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
             painter.setFont(badge_font)
-            painter.setPen(QColor("#070B12"))
+            painter.setPen(QColor("#FFFFFF"))
             painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, str(step.step_number))
 
-            # Crisp title + explanation + subtle dismiss micro-hint
+            # Crisp title + full-fit wrapped body + dedicated bottom dismiss hint
             tx = card_shifted.left() + 45.0
             tw = card_shifted.width() - 56.0
             painter.setFont(title_font)
             painter.setPen(QColor("#F8FAFC"))
             painter.drawText(
-                QRectF(tx, card_shifted.top() + 9.0, tw, 19.0),
+                QRectF(tx, card_shifted.top() + 10.0, tw, 20.0),
                 Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
                 fm_t.elidedText(title_text, Qt.TextElideMode.ElideRight, int(tw)),
             )
             if body_text:
                 painter.setFont(body_font)
-                painter.setPen(QColor("#CBD5E1"))
+                painter.setPen(QColor("#E2E8F0"))
                 painter.drawText(
-                    QRectF(tx, card_shifted.top() + 29.0, tw, max(16.0, body_h + 4.0)),
+                    QRectF(tx, card_shifted.top() + 33.0, tw, body_h),
                     Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop | Qt.TextFlag.TextWordWrap,
                     body_text,
                 )
 
             painter.setFont(hint_font)
-            painter.setPen(QColor("#64748B"))
+            painter.setPen(QColor("#94A3B8"))
             painter.drawText(
-                QRectF(tx, card_shifted.bottom() - 16.0, tw, 12.0),
+                QRectF(tx, card_shifted.bottom() - 17.0, tw, 13.0),
                 Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
                 "Scroll or click to dismiss",
             )

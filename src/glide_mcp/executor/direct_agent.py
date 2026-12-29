@@ -368,22 +368,67 @@ class DirectOnScreenAgent:
             return perm.reason, None
 
         if self.policy.mode == SessionMode.TEACH:
+            # Auto-scroll through scrollable pages in Teach Mode so local/standalone
+            # guidance inspects the entire page (not just the first viewport).
+            all_lines: list[str] = []
+            seen: set[str] = set()
+            if snap is not None:
+                for line in _format_clean_ui_for_teach(command, snap, max_items=18).splitlines():
+                    if line not in seen:
+                        seen.add(line)
+                        all_lines.append(line)
+                cx, cy = snap.window.rect.center
+                scrolls_done = 0
+                prev_snap = snap
+                for _ in range(4):
+                    if self.policy.is_killed or self.policy.is_paused:
+                        break
+                    s_res, post = self.executor.run_batch(
+                        [ActionStep(action=ActionType.SCROLL, x=cx, y=cy, scroll_delta=-6, wait_ms=140)],
+                        initial_snapshot=prev_snap,
+                        stop_on_failure=True,
+                        skip_post_snapshot=False,
+                    )
+                    if not s_res.success or post is None:
+                        break
+                    scrolls_done += 1
+                    added = 0
+                    for line in _format_clean_ui_for_teach(command, post, max_items=18).splitlines():
+                        if line not in seen:
+                            seen.add(line)
+                            all_lines.append(line)
+                            added += 1
+                    prev_snap = post
+                    if added == 0:
+                        break
+                if scrolls_done > 0 and not self.policy.is_killed and not self.policy.is_paused:
+                    self.executor.run_batch(
+                        [
+                            ActionStep(action=ActionType.SCROLL, x=cx, y=cy, scroll_delta=6, wait_ms=40)
+                            for _ in range(scrolls_done)
+                        ],
+                        initial_snapshot=prev_snap,
+                        stop_on_failure=False,
+                        skip_post_snapshot=True,
+                    )
+
+            clean_ui = "\n".join(all_lines[:42]) if all_lines else _format_clean_ui_for_teach(command, snap, max_items=18)
             llm = self._llm_getter()
-            clean_ui = _format_clean_ui_for_teach(command, snap, max_items=18)
             if llm.name != "deterministic":
                 ans = llm.summarize(
-                    "You are a concise software & website guide. Using ONLY the real visible "
-                    "buttons/links listed below, write 2-3 short numbered steps answering the user. "
+                    "You are a thorough, clear software & website guide in Teach Mode. Using ONLY "
+                    "the real visible sections/buttons/links gathered across the full page below, "
+                    "give a detailed, structured numbered walkthrough answering the user. "
                     "Do NOT invent buttons that are not listed.\n\n"
                     f"{clean_ui}\n\n"
                     f"User question: {command}\n"
-                    "Short numbered steps:",
-                    max_tokens=140,
+                    "Detailed numbered walkthrough:",
+                    max_tokens=220,
                 )
                 if ans:
                     return ans, None
             return (
-                f"Visible controls on '{active_win.title if active_win else 'Desktop'}':\n{clean_ui}",
+                f"Full-page controls on '{active_win.title if active_win else 'Desktop'}':\n{clean_ui}",
                 None,
             )
 

@@ -135,24 +135,23 @@ class _CircularOrbButton(QWidget):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        # Base accent color: Amber in ACT, Sky Blue in TEACH, Emerald pulse while executing
+        # White frosted orb with subtle light pink glow (blush pulse while executing)
         if self._executing:
-            accent = QColor("#34D399")
-            # Smooth breathing ring alpha while executing
+            accent = QColor("#9333EA")
             wave = abs(10 - self._pulse_phase) / 10.0
-            ring_alpha = int(130 + wave * 125)
+            ring_alpha = int(145 + wave * 110)
             ring_w = 2.6
         elif self._mode == SessionMode.TEACH:
-            accent = QColor("#38BDF8")
-            ring_alpha = 210 if self._hovered else 140
-            ring_w = 1.8
+            accent = QColor("#9333EA")
+            ring_alpha = 225 if self._hovered else 165
+            ring_w = 1.9
         else:
-            accent = QColor("#F59E0B")
-            ring_alpha = 215 if self._hovered else 145
-            ring_w = 1.8
+            accent = QColor("#FB923C")
+            ring_alpha = 225 if self._hovered else 165
+            ring_w = 1.9
 
-        # Dark frosted circle body
-        bg = QColor("#2D2D33" if self._hovered else "#222226")
+        # Crisp white circle body with soft blush tint on hover
+        bg = QColor("#F5F3FF" if self._hovered else "#FFFFFF")
         ring = QColor(accent)
         ring.setAlpha(ring_alpha)
 
@@ -166,12 +165,12 @@ class _CircularOrbButton(QWidget):
             painter.setPen(Qt.PenStyle.NoPen)
             for idx, offset in enumerate((-6.0, 0.0, 6.0)):
                 active_dot = (self._pulse_phase // 3) % 3 == idx
-                c = QColor("#6EE7B7" if active_dot else "#71717A")
+                c = QColor("#7C3AED" if active_dot else "#DDD6FE")
                 r = 2.4 if active_dot else 1.7
                 painter.setBrush(c)
                 painter.drawEllipse(QPointF(cx + offset, cy), r, r)
         else:
-            pen = QPen(QColor("#F4F4F6"), 1.8)
+            pen = QPen(QColor("#27272A"), 1.8)
             pen.setCapStyle(Qt.PenCapStyle.RoundCap)
             pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
             painter.setPen(pen)
@@ -214,15 +213,15 @@ class _SendActionButton(QPushButton):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
 
-        bg = QColor("#45454D" if self._hovered else "#35353B")
-        ring = QColor("#38BDF8" if self._mode == SessionMode.TEACH else "#F59E0B")
-        ring.setAlpha(185 if self._hovered else 110)
+        bg = QColor("#EDE9FE" if self._hovered else "#F5F3FF")
+        ring = QColor("#9333EA" if self._mode == SessionMode.TEACH else "#C084FC")
+        ring.setAlpha(215 if self._hovered else 155)
 
         painter.setPen(QPen(ring, 1.5))
         painter.setBrush(bg)
         painter.drawEllipse(QRectF(2, 2, self.width() - 4, self.height() - 4))
 
-        arrow_color = QColor("#FFFFFF" if self._mode == SessionMode.TEACH else "#FDE68A")
+        arrow_color = QColor("#6D28D9" if self._mode == SessionMode.TEACH else "#5B21B6")
         pen = QPen(arrow_color, 2.0)
         pen.setCapStyle(Qt.PenCapStyle.RoundCap)
         pen.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
@@ -248,6 +247,7 @@ class GlideFloatingBar(QWidget):
 
     ipc_message_received = Signal(dict)
     local_reply_ready = Signal(str)
+    teach_arrow_ready = Signal(int, object)
 
     def __init__(
         self,
@@ -262,12 +262,14 @@ class GlideFloatingBar(QWidget):
         self.ipc_client = ipc_client
         self.policy = policy or SecurityPolicyEngine(self.config)
         self.mode = initial_mode
+        self._user_set_mode: bool = False
         self.attached_window: WindowInfo | None = None
         self._drag_offset: QPoint | None = None
         self._teach_steps: list[TeachStep] = []
         self._teach_header: str = ""
         self._teach_target_hwnd: int = 0
         self._teach_index: int = 0
+        self._teach_req_seq: int = 0
         self._is_collapsed: bool = start_collapsed
         self._is_executing: bool = False
         self._pending_confirm: dict[str, Any] | None = None
@@ -293,6 +295,7 @@ class GlideFloatingBar(QWidget):
 
         self.ipc_message_received.connect(self._handle_ipc_message)
         self.local_reply_ready.connect(self._on_local_reply_ready)
+        self.teach_arrow_ready.connect(self._on_teach_arrow_ready)
 
     @property
     def is_collapsed(self) -> bool:
@@ -315,12 +318,17 @@ class GlideFloatingBar(QWidget):
         self.reply_card.setStyleSheet(
             """
             #replyCard {
-                background-color: rgba(28, 28, 32, 244);
-                border: 1px solid rgba(68, 68, 76, 200);
+                background-color: rgba(255, 255, 255, 250);
+                border: 1px solid rgba(244, 180, 206, 215);
                 border-radius: 14px;
             }
             """
         )
+        reply_shadow = QGraphicsDropShadowEffect(self.reply_card)
+        reply_shadow.setBlurRadius(24)
+        reply_shadow.setOffset(0, 4)
+        reply_shadow.setColor(QColor(147, 51, 234, 85))
+        self.reply_card.setGraphicsEffect(reply_shadow)
         reply_outer = QVBoxLayout(self.reply_card)
         reply_outer.setContentsMargins(14, 8, 10, 8)
         reply_outer.setSpacing(6)
@@ -345,12 +353,12 @@ class GlideFloatingBar(QWidget):
                 margin: 2px 0 2px 2px;
             }
             QScrollBar::handle:vertical {
-                background: rgba(161, 161, 170, 120);
+                background: rgba(147, 51, 234, 105);
                 border-radius: 3px;
                 min-height: 24px;
             }
             QScrollBar::handle:vertical:hover {
-                background: rgba(212, 212, 216, 190);
+                background: rgba(236, 72, 153, 170);
             }
             QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {
                 height: 0px;
@@ -366,7 +374,7 @@ class GlideFloatingBar(QWidget):
         self.reply_label.setWordWrap(True)
         self.reply_label.setFont(QFont("Segoe UI", 9))
         self.reply_label.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        self.reply_label.setStyleSheet("color: #E4E4E7; background: transparent; border: none; padding-right: 4px;")
+        self.reply_label.setStyleSheet("color: #18181B; background: transparent; border: none; padding-right: 4px;")
         self.reply_scroll.setWidget(self.reply_label)
         reply_top.addWidget(self.reply_scroll, 1)
 
@@ -374,8 +382,8 @@ class GlideFloatingBar(QWidget):
         dismiss_btn.setFixedSize(20, 20)
         dismiss_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         dismiss_btn.setStyleSheet(
-            "QPushButton { background: transparent; color: #A1A1AA; border: none; font-size: 13px; }"
-            "QPushButton:hover { color: #FFFFFF; }"
+            "QPushButton { background: transparent; color: #71717A; border: none; font-size: 13px; }"
+            "QPushButton:hover { color: #6D28D9; }"
         )
         dismiss_btn.clicked.connect(self.hide_reply)
         reply_top.addWidget(dismiss_btn, 0, Qt.AlignmentFlag.AlignTop)
@@ -389,22 +397,27 @@ class GlideFloatingBar(QWidget):
 
         self.teach_progress_lbl = QLabel("", self.teach_nav)
         self.teach_progress_lbl.setFont(QFont("Segoe UI", 8, QFont.Weight.DemiBold))
-        self.teach_progress_lbl.setStyleSheet("color: #7DD3FC; background: transparent; border: none;")
+        self.teach_progress_lbl.setStyleSheet("color: #7C3AED; background: transparent; border: none;")
         nav_layout.addWidget(self.teach_progress_lbl, 1)
 
         btn_css = (
-            "QPushButton { background: rgba(255,255,255,14); color: #E4E4E7; border: 1px solid #3F3F46;"
-            " border-radius: 8px; padding: 2px 9px; font-size: 11px; }"
-            "QPushButton:hover { background: rgba(56,189,248,45); border-color: #38BDF8; color: #FFFFFF; }"
-            "QPushButton:disabled { color: #52525B; background: transparent; border-color: #2E2E33; }"
+            "QPushButton { background: #F5F3FF; color: #3B0764; border: 1px solid #DDD6FE;"
+            " border-radius: 8px; padding: 3px 12px; font-size: 11px; font-weight: 600; outline: none; }"
+            "QPushButton:hover { background: #EDE9FE; border-color: #9333EA; color: #581C87; }"
+            "QPushButton:pressed { background: #DDD6FE; }"
+            "QPushButton:disabled { color: #A1A1AA; background: #FAFAFA; border-color: #E4E4E7; }"
         )
         self.prev_step_btn = QPushButton("‹ Prev", self.teach_nav)
+        self.prev_step_btn.setFixedHeight(26)
+        self.prev_step_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.prev_step_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.prev_step_btn.setStyleSheet(btn_css)
         self.prev_step_btn.clicked.connect(self.prev_teach_step)
         nav_layout.addWidget(self.prev_step_btn)
 
         self.next_step_btn = QPushButton("Next ›", self.teach_nav)
+        self.next_step_btn.setFixedHeight(26)
+        self.next_step_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.next_step_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         self.next_step_btn.setStyleSheet(btn_css)
         self.next_step_btn.clicked.connect(self.next_teach_step)
@@ -422,9 +435,9 @@ class GlideFloatingBar(QWidget):
         allow_btn = QPushButton("Allow Once", self.confirm_row)
         allow_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         allow_btn.setStyleSheet(
-            "QPushButton { background: #10B981; color: #052E16; border: none; border-radius: 8px;"
+            "QPushButton { background: #ECFDF5; color: #065F46; border: 1px solid #6EE7B7; border-radius: 8px;"
             " padding: 3px 10px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: #34D399; }"
+            "QPushButton:hover { background: #10B981; color: #FFFFFF; border-color: #10B981; }"
         )
         allow_btn.clicked.connect(self._approve_pending_confirm)
         confirm_layout.addWidget(allow_btn)
@@ -432,9 +445,9 @@ class GlideFloatingBar(QWidget):
         deny_btn = QPushButton("Deny", self.confirm_row)
         deny_btn.setCursor(QCursor(Qt.CursorShape.PointingHandCursor))
         deny_btn.setStyleSheet(
-            "QPushButton { background: rgba(239,68,68,35); color: #FCA5A5; border: 1px solid #EF4444;"
+            "QPushButton { background: #FEF2F2; color: #B91C1C; border: 1px solid #FCA5A5;"
             " border-radius: 8px; padding: 3px 10px; font-size: 11px; font-weight: 600; }"
-            "QPushButton:hover { background: #EF4444; color: #FFFFFF; }"
+            "QPushButton:hover { background: #EF4444; color: #FFFFFF; border-color: #EF4444; }"
         )
         deny_btn.clicked.connect(self._deny_pending_confirm)
         confirm_layout.addWidget(deny_btn)
@@ -449,9 +462,9 @@ class GlideFloatingBar(QWidget):
         # Compact circular orb widget (visible when collapsed or executing a task)
         self.orb_btn = _CircularOrbButton(self)
         orb_shadow = QGraphicsDropShadowEffect(self.orb_btn)
-        orb_shadow.setBlurRadius(14)
-        orb_shadow.setOffset(0, 4)
-        orb_shadow.setColor(QColor(0, 0, 0, 150))
+        orb_shadow.setBlurRadius(18)
+        orb_shadow.setOffset(0, 2)
+        orb_shadow.setColor(QColor(147, 51, 234, 110))
         self.orb_btn.setGraphicsEffect(orb_shadow)
         self.orb_btn.clicked.connect(self.expand)
         self.orb_btn.context_menu_requested.connect(self._open_orb_menu)
@@ -467,17 +480,17 @@ class GlideFloatingBar(QWidget):
         self.pill_frame.setStyleSheet(
             """
             #glidePill {
-                background-color: rgba(34, 34, 38, 246);
-                border: 1px solid rgba(72, 72, 78, 210);
+                background-color: rgba(255, 255, 255, 248);
+                border: 1px solid rgba(244, 180, 206, 220);
                 border-radius: 23px;
             }
             """
         )
 
         shadow = QGraphicsDropShadowEffect(self.pill_frame)
-        shadow.setBlurRadius(22)
-        shadow.setOffset(0, 6)
-        shadow.setColor(QColor(0, 0, 0, 140))
+        shadow.setBlurRadius(26)
+        shadow.setOffset(0, 4)
+        shadow.setColor(QColor(147, 51, 234, 95))
         self.pill_frame.setGraphicsEffect(shadow)
 
         pill_layout = QHBoxLayout(self.pill_frame)
@@ -493,7 +506,7 @@ class GlideFloatingBar(QWidget):
             """
             QPushButton {
                 background-color: transparent;
-                color: #D4D4D8;
+                color: #52525B;
                 border: none;
                 border-radius: 14px;
                 font-size: 19px;
@@ -501,8 +514,8 @@ class GlideFloatingBar(QWidget):
                 padding-bottom: 2px;
             }
             QPushButton:hover {
-                background-color: rgba(255, 255, 255, 18);
-                color: #FFFFFF;
+                background-color: rgba(147, 51, 234, 26);
+                color: #6D28D9;
             }
             """
         )
@@ -527,9 +540,9 @@ class GlideFloatingBar(QWidget):
             QLineEdit {
                 background: transparent;
                 border: none;
-                color: #F4F4F6;
-                selection-background-color: #38BDF8;
-                selection-color: #09090B;
+                color: #18181B;
+                selection-background-color: #DDD6FE;
+                selection-color: #831843;
             }
             """
         )
@@ -549,18 +562,18 @@ class GlideFloatingBar(QWidget):
         self.close_btn.setStyleSheet(
             """
             QPushButton {
-                background-color: #2E2E33;
-                color: #E4E4E7;
-                border: 1px solid #4A4A52;
+                background-color: #FFFFFF;
+                color: #52525B;
+                border: 1px solid #DDD6FE;
                 border-radius: 11px;
                 font-size: 13px;
                 font-weight: 600;
                 padding-bottom: 1px;
             }
             QPushButton:hover {
-                background-color: #3F3F46;
-                border-color: #71717A;
-                color: #FFFFFF;
+                background-color: #FFF1F5;
+                border-color: #9333EA;
+                color: #6D28D9;
             }
             """
         )
@@ -644,13 +657,13 @@ class GlideFloatingBar(QWidget):
             self.mode_badge.setStyleSheet(
                 """
                 QPushButton {
-                    background-color: rgba(56, 189, 248, 34);
-                    color: #7DD3FC;
-                    border: 1px solid rgba(56, 189, 248, 95);
+                    background-color: rgba(147, 51, 234, 30);
+                    color: #6D28D9;
+                    border: 1px solid rgba(147, 51, 234, 120);
                     border-radius: 10px;
                     padding: 0 7px;
                 }
-                QPushButton:hover { background-color: rgba(56, 189, 248, 55); }
+                QPushButton:hover { background-color: rgba(147, 51, 234, 52); }
                 """
             )
             placeholder = (
@@ -663,13 +676,13 @@ class GlideFloatingBar(QWidget):
             self.mode_badge.setStyleSheet(
                 """
                 QPushButton {
-                    background-color: rgba(245, 158, 11, 38);
-                    color: #FCD34D;
-                    border: 1px solid rgba(245, 158, 11, 110);
+                    background-color: rgba(251, 146, 60, 28);
+                    color: #C2410C;
+                    border: 1px solid rgba(251, 146, 60, 115);
                     border-radius: 10px;
                     padding: 0 7px;
                 }
-                QPushButton:hover { background-color: rgba(245, 158, 11, 60); }
+                QPushButton:hover { background-color: rgba(251, 146, 60, 50); }
                 """
             )
             placeholder = (
@@ -681,6 +694,8 @@ class GlideFloatingBar(QWidget):
 
     def set_mode(self, mode: SessionMode, notify_ipc: bool = True) -> None:
         self.mode = mode
+        if notify_ipc:
+            self._user_set_mode = True
         self.policy.set_mode(mode)
         self._apply_mode_visuals()
         if notify_ipc and self.ipc_client is not None:
@@ -695,14 +710,14 @@ class GlideFloatingBar(QWidget):
         menu.setStyleSheet(
             """
             QMenu {
-                background-color: #232327;
-                color: #F4F4F6;
-                border: 1px solid #3F3F46;
+                background-color: #FFFFFF;
+                color: #18181B;
+                border: 1px solid #DDD6FE;
                 border-radius: 10px;
                 padding: 6px;
             }
             QMenu::item { padding: 6px 14px; border-radius: 6px; }
-            QMenu::item:selected { background-color: #38BDF8; color: #09090B; }
+            QMenu::item:selected { background-color: #EDE9FE; color: #5B21B6; }
             """
         )
         act_open = menu.addAction("Open command box")
@@ -720,14 +735,14 @@ class GlideFloatingBar(QWidget):
         menu.setStyleSheet(
             """
             QMenu {
-                background-color: #232327;
-                color: #F4F4F6;
-                border: 1px solid #3F3F46;
+                background-color: #FFFFFF;
+                color: #18181B;
+                border: 1px solid #DDD6FE;
                 border-radius: 10px;
                 padding: 6px;
             }
             QMenu::item { padding: 6px 14px; border-radius: 6px; }
-            QMenu::item:selected { background-color: #38BDF8; color: #09090B; }
+            QMenu::item:selected { background-color: #EDE9FE; color: #5B21B6; }
             """
         )
 
@@ -830,7 +845,7 @@ class GlideFloatingBar(QWidget):
         self.collapse(executing=True)
 
         if self.ipc_client is not None:
-            self.ipc_client.send({"type": "user_prompt", "text": text})
+            self.ipc_client.send({"type": "user_prompt", "text": text, "mode": self.mode.value})
             return text
 
         threading.Thread(
@@ -964,12 +979,34 @@ class GlideFloatingBar(QWidget):
         else:
             self.teach_nav.hide()
         self.show_reply("\n".join(lines), keep_teach_nav=(total > 1))
-        # Auto-scroll the webpage back to the target element if the user scrolled away,
-        # then point the animated curved arrow at its fresh on-screen position!
+        # Keep Prev/Next clicks instant (<1ms, zero Qt GUI freeze!) by resolving ScrollIntoView
+        # asynchronously on a worker thread and showing the arrow as soon as it's positioned.
+        self._teach_req_seq += 1
+        req_seq = self._teach_req_seq
         if step.target_name and self._teach_target_hwnd:
-            fresh_bb = scroll_element_into_view_and_locate(self._teach_target_hwnd, step.target_name)
-            if fresh_bb is not None:
-                step.bbox = fresh_bb
+            hwnd_snap = self._teach_target_hwnd
+            name_snap = step.target_name
+            step_copy = step.model_copy()
+
+            def _resolve_async() -> None:
+                fresh_bb = scroll_element_into_view_and_locate(hwnd_snap, name_snap)
+                if fresh_bb is not None:
+                    step_copy.bbox = fresh_bb
+                self.teach_arrow_ready.emit(req_seq, step_copy)
+
+            threading.Thread(target=_resolve_async, daemon=True).start()
+        elif step.bbox is not None:
+            self._teach_overlay.set_steps(
+                [step],
+                target_hwnd=self._teach_target_hwnd,
+                bar_hwnd=int(self.winId()),
+            )
+        else:
+            self._teach_overlay.clear_steps()
+
+    def _on_teach_arrow_ready(self, req_seq: int, step: TeachStep) -> None:
+        if req_seq != self._teach_req_seq or not self._teach_steps:
+            return
         if step.bbox is not None:
             self._teach_overlay.set_steps(
                 [step],
@@ -1038,7 +1075,7 @@ class GlideFloatingBar(QWidget):
         if mtype == "task_state":
             self.set_executing(bool(msg.get("running")))
         elif mtype == "session_update":
-            if "mode" in msg:
+            if "mode" in msg and not self._user_set_mode:
                 try:
                     self.set_mode(SessionMode(msg["mode"]), notify_ipc=False)
                 except ValueError:

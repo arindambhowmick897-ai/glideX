@@ -151,16 +151,24 @@ class LocalIPCServer:
         mtype = msg.get("type")
         if mtype == "user_prompt":
             text = (msg.get("text") or "").strip()
+            enqueued = False
             if text:
                 # Atomic ownership check: enqueue ONLY when an MCP agent is actively waiting,
                 # preventing duplicate execution between DirectOnScreenAgent and wait_for_bar_prompt!
                 with self._clients_lock:
                     agent_waiting = self._waiting_agents > 0
-                if agent_waiting:
-                    self._prompt_queue.put(text)
-                    msg["_enqueued_for_agent"] = True
-                else:
-                    msg["_enqueued_for_agent"] = False
+                msg["_enqueued_for_agent"] = agent_waiting
+                enqueued = agent_waiting
+            # Dispatch _on_event BEFORE waking the waiting agent so mode/state from user_prompt
+            # (e.g. TEACH mode) is synced synchronously with zero race condition.
+            if self._on_event is not None:
+                try:
+                    self._on_event(msg)
+                except Exception:
+                    pass
+            if enqueued:
+                self._prompt_queue.put(text)
+            return
         elif mtype in ("kill_switch", "bar_closed"):
             # Wake up any waiting MCP agent immediately so it knows the session disconnected
             self._prompt_queue.put(self._disconnect_sentinel)

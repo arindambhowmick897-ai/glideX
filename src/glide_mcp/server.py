@@ -41,6 +41,7 @@ from glide_mcp.memory.skill_cache import LocalSkillCache
 from glide_mcp.memory.summary import RollingStateMemory
 from glide_mcp.models import (
     ActionStep,
+    ActionType,
     BoundingBox,
     SessionMode,
     TeachStep,
@@ -139,6 +140,7 @@ class GlideSessionController:
         )
         self._bar_proc: subprocess.Popen[bytes] | None = None
         self._session_active: bool = False
+        self._user_locked_mode: SessionMode | None = None
         self._last_snapshot: UISnapshot | None = None
         self._watcher_running: bool = False
         self._last_watched_key: tuple[int, str] | None = None
@@ -300,6 +302,15 @@ class GlideSessionController:
     def _on_bar_event(self, msg: dict[str, Any]) -> None:
         mtype = msg.get("type")
         if mtype == "user_prompt":
+            raw_mode = msg.get("mode")
+            if raw_mode is not None:
+                try:
+                    prompt_mode = SessionMode(str(raw_mode).strip().lower())
+                    self._user_locked_mode = prompt_mode
+                    self.policy.set_mode(prompt_mode)
+                    self.memory.mode = prompt_mode
+                except ValueError:
+                    pass
             text = str(msg.get("text") or "").strip()
             if text:
                 if self.policy.is_paused:
@@ -339,6 +350,7 @@ class GlideSessionController:
         elif mtype == "mode_changed":
             try:
                 new_mode = SessionMode(str(msg.get("mode")))
+                self._user_locked_mode = new_mode
                 self.policy.set_mode(new_mode)
                 self.memory.mode = new_mode
                 self.memory.record_step(f"Switched mode to {new_mode.value.upper()}")
@@ -395,6 +407,9 @@ class GlideSessionController:
     ) -> dict[str, Any]:
         """Start Glide MCP immediately in 'act' or 'teach' mode AND return live UI state in 1 call."""
         session_mode = SessionMode(mode.strip().lower())
+        # Never overwrite a mode the user explicitly chose in the orb during an active session
+        if self._session_active and self._user_locked_mode is not None:
+            session_mode = self._user_locked_mode
         self.policy.reset_kill_switch()
         self.policy.set_mode(session_mode)
         self.memory.reset(mode=session_mode, goal=goal)
@@ -479,6 +494,7 @@ class GlideSessionController:
         self.input_locker.release_task_lock()
         self.policy.revoke_window()
         self._session_active = False
+        self._user_locked_mode = None
         self._last_snapshot = None
         self._stop_window_watcher()
         self.screen_monitor.stop()
@@ -727,12 +743,22 @@ class GlideSessionController:
             self.input_locker.acquire_task_lock()
             self.ipc.broadcast({"type": "task_state", "running": True})
         state = self.get_session_state(include_ui_tree=True)
-        return {
+        resp: dict[str, Any] = {
             "received": True,
             "disconnected": False,
+            "mode": self.policy.mode.value,
             "prompt": prompt,
             "state": state,
         }
+        if self.policy.mode == SessionMode.TEACH:
+            resp["mode_note"] = (
+                "TEACH mode is active (user-selected). Continue working in TEACH mode — "
+                "call `scan_page_for_teach()` first to visibly scroll through the entire website/app "
+                "and inspect every section, button, and feature from top to bottom, then deliver a "
+                "detailed walkthrough via `show_teach_overlay()`. Do NOT switch to ACT mode until "
+                "the user changes mode themselves."
+            )
+        return resp
 
     def wait_for_bar_prompt(self, timeout_seconds: float = 120.0) -> dict[str, Any]:
         """Keep the MCP agent connected and waiting for the next command typed in the glideX orb.
@@ -783,12 +809,22 @@ class GlideSessionController:
             self.input_locker.acquire_task_lock()
             self.ipc.broadcast({"type": "task_state", "running": True})
         state = self.get_session_state(include_ui_tree=True)
-        return {
+        resp: dict[str, Any] = {
             "received": True,
             "disconnected": False,
+            "mode": self.policy.mode.value,
             "prompt": prompt,
             "state": state,
         }
+        if self.policy.mode == SessionMode.TEACH:
+            resp["mode_note"] = (
+                "TEACH mode is active (user-selected). Continue working in TEACH mode — "
+                "call `scan_page_for_teach()` first to visibly scroll through the entire website/app "
+                "and inspect every section, button, and feature from top to bottom, then deliver a "
+                "detailed walkthrough via `show_teach_overlay()`. Do NOT switch to ACT mode until "
+                "the user changes mode themselves."
+            )
+        return resp
 
     def show_teach_overlay(
         self,
@@ -841,7 +877,7 @@ class GlideSessionController:
                     bbox=bbox,
                     title=title,
                     instruction=instr,
-                    accent_color=str(raw.get("accent_color") or "#38BDF8"),
+                    accent_color=str(raw.get("accent_color") or "#9333EA"),
                 )
             )
 
@@ -877,6 +913,173 @@ class GlideSessionController:
         if res.get("ok"):
             self.memory.record_step(f"Analyzed webpage in background: {res.get('title') or target_url}")
         return res
+
+    def scan_page_for_teach(
+        self,
+        max_scrolls: int = 8,
+        scroll_delta: int = -6,
+        return_to_top: bool = True,
+    ) -> dict[str, Any]:
+        """Visibly scroll through the open website or scrollable app in Teach Mode, capturing and
+        deduplicating all sections, headings, text, and interactive controls from top to bottom so
+        you can give a complete, detailed walkthrough without missing below-the-fold content."""
+        self._touch_mcp_activity()
+        target_win = self._resolve_active_window()
+        if target_win is None:
+            return {"ok": False, "reason": "No active window found to scan."}
+
+        perm = self.policy.check_perception_allowed(target_window=target_win)
+        if not perm.allowed:
+            return {
+                "ok": False,
+                "ask_user_first": perm.ask_user_first,
+                "reason": perm.reason,
+            }
+
+        clamped_scrolls = max(1, min(int(max_scrolls), 12))
+        step_delta = int(scroll_delta) if int(scroll_delta) < 0 else -abs(int(scroll_delta) or 6)
+        cx, cy = target_win.rect.center
+
+        self.ipc.broadcast({"type": "clear_teach_overlay"})
+        self.ipc.broadcast({"type": "task_state", "running": True})
+
+        seen_keys: set[tuple[str, str]] = set()
+        sections: list[dict[str, Any]] = []
+        interactive_controls: list[dict[str, Any]] = []
+        interactive_roles = {
+            "Button",
+            "Link",
+            "Input",
+            "Tab",
+            "MenuItem",
+            "CheckBox",
+            "Radio",
+            "ComboBox",
+            "Slider",
+            "Spinner",
+            "Toggle",
+        }
+
+        def _collect(snap: UISnapshot, viewport_idx: int) -> tuple[list[str], set[tuple[str, str]]]:
+            viewport_sigs: set[tuple[str, str]] = set()
+            new_items: list[str] = []
+            for el in snap.elements:
+                name = (el.name or "").strip()
+                if not name:
+                    continue
+                sig = (el.role, name)
+                viewport_sigs.add(sig)
+                if sig in seen_keys:
+                    continue
+                seen_keys.add(sig)
+                new_items.append(f'{el.role}:"{name[:90]}"')
+                if el.role in interactive_roles and len(interactive_controls) < 80:
+                    interactive_controls.append(
+                        {
+                            "role": el.role,
+                            "name": name[:90],
+                            "viewport": viewport_idx,
+                        }
+                    )
+            if new_items:
+                sections.append({"viewport": viewport_idx, "new_items": new_items[:45]})
+            return new_items, viewport_sigs
+
+        scrolls_performed = 0
+        returned = False
+        cur_snap = self._capture_snapshot_internal(target_win)
+        self._last_snapshot = cur_snap
+        page_url = cur_snap.page_url
+        _new0, prev_sigs = _collect(cur_snap, 0)
+
+        try:
+            stale_scrolls = 0
+            for idx in range(1, clamped_scrolls + 1):
+                if self.policy.is_killed or self.policy.is_paused:
+                    break
+                res, post_snap = self.executor.run_batch(
+                    steps=[
+                        ActionStep(
+                            action=ActionType.SCROLL,
+                            x=cx,
+                            y=cy,
+                            scroll_delta=step_delta,
+                            wait_ms=180,
+                        )
+                    ],
+                    initial_snapshot=cur_snap,
+                    stop_on_failure=True,
+                    skip_post_snapshot=False,
+                )
+                if not res.success:
+                    break
+                scrolls_performed += 1
+                if post_snap is None:
+                    post_snap = self._capture_snapshot_internal(target_win)
+                cur_snap = post_snap
+                if not page_url and cur_snap.page_url:
+                    page_url = cur_snap.page_url
+                new_items, cur_sigs = _collect(cur_snap, idx)
+                if cur_sigs == prev_sigs:
+                    break
+                if not new_items:
+                    stale_scrolls += 1
+                    if stale_scrolls >= 2:
+                        break
+                else:
+                    stale_scrolls = 0
+                prev_sigs = cur_sigs
+
+            if return_to_top and scrolls_performed > 0 and not self.policy.is_killed and not self.policy.is_paused:
+                up_steps = [
+                    ActionStep(
+                        action=ActionType.SCROLL,
+                        x=cx,
+                        y=cy,
+                        scroll_delta=abs(step_delta),
+                        wait_ms=40,
+                    )
+                    for _ in range(scrolls_performed)
+                ]
+                up_res, top_snap = self.executor.run_batch(
+                    steps=up_steps,
+                    initial_snapshot=cur_snap,
+                    stop_on_failure=False,
+                    skip_post_snapshot=False,
+                )
+                returned = bool(up_res.success)
+                if top_snap is not None:
+                    cur_snap = top_snap
+        finally:
+            self.ipc.broadcast({"type": "task_state", "running": False})
+
+        self._last_snapshot = cur_snap
+        self.memory.record_snapshot(cur_snap)
+        self.memory.record_step(
+            f"Teach Mode full-page scan: {len(sections)} section(s), {len(seen_keys)} items across {scrolls_performed} scroll(s)"
+        )
+
+        page_summary: dict[str, Any] | None = None
+        if page_url:
+            bg = _fetch_page_summary_impl(page_url)
+            if bg.get("ok"):
+                page_summary = bg
+
+        return {
+            "ok": True,
+            "mode": self.policy.mode.value,
+            "window_title": target_win.title,
+            "process_name": target_win.process_name,
+            "page_url": page_url,
+            "scrolls_performed": scrolls_performed,
+            "returned_to_top": returned,
+            "total_unique_items": len(seen_keys),
+            "sections": sections,
+            "interactive_controls": interactive_controls,
+            "page_summary": page_summary,
+            "top_ui_tree_compact": cur_snap.to_compact_text(self.config.max_ui_elements),
+            "rolling_summary": self.memory.build_summary(allow_llm_refresh=False).summary_text,
+        }
 
     def clear_teach_overlay(self) -> dict[str, Any]:
         """Clear Teach Mode guidance from the Floating Bar card."""
@@ -1083,10 +1286,11 @@ mcp = FastMCP(
         "PCs, ONLY call `capture_screen()` when UIA has <3 elements, a visual question is asked, "
         "or a pre-click occlusion/popup aborts a batch.\n"
         "6. INTERACTIVE TEACH MODE (WEBSITES & SOFTWARE): When teaching a website or desktop app:\n"
+        "   - USER-CONTROLLED MODE LOCK (CRITICAL): When the user submits a prompt in TEACH mode (`mode == 'teach'`), CONTINUE working in TEACH mode for that prompt and all follow-ups. NEVER switch to ACT mode or call `start_session(mode='act')` on your own — ONLY change mode when the user explicitly switches it themselves.\n"
+        "   - FULL-PAGE SCROLL & INSPECTION IN TEACH MODE (CRITICAL): Never stop at just the first viewport! When teaching or explaining a website or scrollable app in Teach Mode, ALWAYS call `scan_page_for_teach()` first so glideX visibly scrolls through the entire page top-to-bottom, inspects every section/button/form/feature, and returns to the top — then give a complete, detailed walkthrough covering everything on the page.\n"
         "   - NEVER mention unrelated browser extensions, bookmarks, or browser toolbar chrome — focus ONLY on the website/app content itself.\n"
-        "   - Use `page_url` from `get_session_state()` + `fetch_page_summary(url)` to analyze what the website does in the background (~300ms).\n"
-        "   - You CAN scroll (`scroll`) and safely click (`click`) live on screen in Teach Mode to explore sections/menus, and take on-demand `capture_screen()` when visual layout helps.\n"
-        "   - Always pass `element_id` (or `x`, `y`) for each step in `show_teach_overlay(steps=[...])` so the sleek animated pointer arrow points directly at each button and explains what it does as the user steps through with Prev/Next.\n"
+        "   - You CAN also scroll (`scroll`) and safely click (`click`) live on screen via `run_action_batch` in Teach Mode to explore tabs/menus/sections, and take on-demand `capture_screen()` when visual layout helps.\n"
+        "   - Pass `element_id` (or `target_name` for below-the-fold controls — glideX auto-scrolls to them on Prev/Next!) for each step in `show_teach_overlay(steps=[...])` so the sleek animated pointer arrow points directly at each button and explains what it does.\n"
         "7. 100% LIVE ON-SCREEN EXECUTION ONLY: NEVER create Excel sheets, Word documents, "
         "organize/move files, or perform ANY user task silently in the background with scripts, "
         "Python libraries, or shell commands. ALWAYS open the real Windows app visibly on screen "
@@ -1184,6 +1388,33 @@ def fetch_page_summary(url: str = "") -> dict[str, Any]:
 
 
 @mcp.tool()
+async def scan_page_for_teach(
+    max_scrolls: int = 8,
+    scroll_delta: int = -6,
+    return_to_top: bool = True,
+) -> dict[str, Any]:
+    """Full-page Teach Mode inspection: visibly scroll through the active website or scrollable
+    app from top to bottom (stopping automatically at the bottom), collect and deduplicate every
+    section, heading, text block, and interactive button/control across all viewports, optionally
+    scroll back to the top, and combine with background page summary so you can give a complete,
+    detailed Teach Mode walkthrough."""
+    _controller._begin_mcp_call()
+    try:
+        return await asyncio.to_thread(
+            _controller.scan_page_for_teach,
+            max_scrolls=max_scrolls,
+            scroll_delta=scroll_delta,
+            return_to_top=return_to_top,
+        )
+    except asyncio.CancelledError:
+        _controller.policy.trigger_kill_switch("Agent execution cancelled by user")
+        _controller.end_session()
+        raise
+    finally:
+        _controller._end_mcp_call()
+
+
+@mcp.tool()
 def clear_teach_overlay() -> dict[str, Any]:
     """Clear Teach Mode guidance from the Floating Bar card."""
     return _controller.clear_teach_overlay()
@@ -1202,7 +1433,9 @@ async def run_action_batch(
     save_as_skill: str = "",
     skip_post_snapshot: bool = False,
 ) -> dict[str, Any]:
-    """Execute 1-50 real-time visible mouse & keyboard actions anywhere on screen (ACT mode).
+    """Execute 1-50 real-time visible mouse & keyboard actions anywhere on screen.
+    In ACT mode all actions are available; in TEACH mode safe exploration actions (`scroll`,
+    `click`, `move`, `focus`, `wait`) are natively allowed while typing/hotkeys stay blocked.
     Always use real visible typing (`type_text`, NOT silent background scripts) so the user can
     watch and press Ctrl+Alt+Esc anytime to pause & redirect mid-task.
     `type_text` supports `\\t` (Tab), `\\n` (Enter), and inline key tokens like `{tab}`, `{enter}`,

@@ -144,6 +144,11 @@ class ActionStep(BaseModel):
             d["action"] = d.pop("type")
         if "target_hwnd" not in d and "hwnd" in d:
             d["target_hwnd"] = d.pop("hwnd")
+        if "scroll_delta" not in d:
+            for alias in ("clicks", "delta", "dy"):
+                if alias in d and d[alias] is not None:
+                    d["scroll_delta"] = int(d.pop(alias))
+                    break
         if "wait_ms" not in d:
             if "ms" in d:
                 d["wait_ms"] = int(d.pop("ms"))
@@ -179,7 +184,7 @@ class TeachStep(BaseModel):
     bbox: BoundingBox | None = None
     title: str = ""
     instruction: str
-    accent_color: str = "#38BDF8"  # Crisp sky blue for Teach highlights
+    accent_color: str = "#A855F7"  # Subtle tech-purple accent for Teach highlights
 
 
 class RollingSummary(BaseModel):
