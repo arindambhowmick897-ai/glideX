@@ -47,6 +47,8 @@ _WM_LBUTTONDOWN = 0x0201
 _WM_RBUTTONDOWN = 0x0204
 _WM_MOUSEWHEEL = 0x020A
 _WM_MOUSEHWHEEL = 0x020E
+_LLMHF_INJECTED = 0x00000001
+_LLMHF_LOWER_IL_INJECTED = 0x00000002
 _GA_ROOT = 2
 
 
@@ -168,6 +170,9 @@ class _PassiveMouseActivityWatcher:
             ):
                 try:
                     info = ctypes.cast(l_param, ctypes.POINTER(_MSLL)).contents
+                    # Ignore synthetic events injected by glideX itself (e.g. sticky-header nudge)
+                    if int(info.flags) & (_LLMHF_INJECTED | _LLMHF_LOWER_IL_INJECTED):
+                        return u32.CallNextHookEx(hook, n_code, w_param, l_param)
                     if not _is_point_in_bar(int(info.pt.x), int(info.pt.y)):
                         self._on_dismiss()
                 except Exception:
@@ -195,7 +200,7 @@ class _PassiveMouseActivityWatcher:
 class TeachOverlayWindow(QWidget):
     """Full-desktop click-through transparent overlay with smooth 60 FPS curved pointer arrows."""
 
-    _dismiss_requested = Signal()
+    _dismiss_requested = Signal(int)
 
     def __init__(self) -> None:
         super().__init__(None)
@@ -212,6 +217,7 @@ class TeachOverlayWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
 
         self._steps: list[TeachStep] = []
+        self._step_gen: int = 0
         self._target_hwnd: int = 0
         self._target_initial_title: str = ""
         self._target_initial_rect: tuple[int, int, int, int] | None = None
@@ -226,11 +232,15 @@ class TeachOverlayWindow(QWidget):
         self._timer.setInterval(16)  # ~60 FPS smooth pointer animation
         self._timer.timeout.connect(self._on_tick)
 
-        self._dismiss_requested.connect(self.fade_out_and_clear)
+        self._dismiss_requested.connect(self._on_dismiss_for_gen)
         self._mouse_watcher = _PassiveMouseActivityWatcher(
-            on_dismiss=lambda: self._dismiss_requested.emit()
+            on_dismiss=lambda: self._dismiss_requested.emit(self._step_gen)
         )
         self._sync_virtual_geometry()
+
+    def _on_dismiss_for_gen(self, gen: int) -> None:
+        if gen == self._step_gen:
+            self.fade_out_and_clear()
 
     def _sync_virtual_geometry(self) -> None:
         app = QApplication.instance()
@@ -251,10 +261,12 @@ class TeachOverlayWindow(QWidget):
         bar_hwnd: int = 0,
     ) -> None:
         valid = [s for s in steps if s.bbox is not None]
+        self._step_gen += 1
         self._steps = valid
         self._target_hwnd = int(target_hwnd or 0)
         self._bar_hwnd = int(bar_hwnd or 0)
         self._fade_out_start = None
+        self._last_drift_check = 0.0
         if self._steps:
             self._target_initial_title, self._target_initial_rect = _get_window_title_and_rect(
                 self._target_hwnd
@@ -278,6 +290,7 @@ class TeachOverlayWindow(QWidget):
         self._fade_out_start = time.monotonic()
 
     def clear_steps(self) -> None:
+        self._step_gen += 1
         self._steps = []
         self._target_hwnd = 0
         self._fade_out_start = None
@@ -320,14 +333,14 @@ class TeachOverlayWindow(QWidget):
                 self.fade_out_and_clear()
                 return
 
-        # Check every 200ms if the target element moved or scrolled off-screen (catches 100% of
-        # scroll methods: mouse wheel, ASUS Precision Touchpad, scrollbar drag, PageDown/Space/Arrows!)
+        # Check every 220ms (after 0.65s smooth-scroll settle grace) if the target element
+        # moved or scrolled off-screen (catches touchpad, scrollbar drag, PageDown/Space/Arrows!)
         if (
             IS_WINDOWS
             and self._target_hwnd
             and not self._drift_checking
-            and (now - self._last_drift_check) >= 0.20
-            and (now - self._anim_start) >= 0.35
+            and (now - self._last_drift_check) >= 0.22
+            and (now - self._anim_start) >= 0.65
         ):
             step0 = self._steps[0]
             if step0.target_name and step0.bbox is not None:
@@ -337,24 +350,26 @@ class TeachOverlayWindow(QWidget):
                 hwnd_snap = self._target_hwnd
                 name_snap = step0.target_name
                 win_rect_snap = self._target_initial_rect
+                gen_snap = self._step_gen
 
                 def _check_drift() -> None:
                     try:
                         live_bb = relocate_element_in_window(
-                            hwnd_snap, name_snap, None, hard_timeout_s=0.25
+                            hwnd_snap, name_snap, None, hard_timeout_s=0.28
                         )
+                        if gen_snap != self._step_gen:
+                            return
                         if live_bb is None:
-                            # Element scrolled completely off-screen or disappeared -> dismiss immediately!
-                            self._dismiss_requested.emit()
+                            self._dismiss_requested.emit(gen_snap)
                             return
                         ncx, ncy = live_bb.center
-                        if abs(ncx - orig_cx) > 10 or abs(ncy - orig_cy) > 10:
-                            self._dismiss_requested.emit()
+                        if abs(ncx - orig_cx) > 16 or abs(ncy - orig_cy) > 16:
+                            self._dismiss_requested.emit(gen_snap)
                             return
                         if win_rect_snap is not None:
                             _wl, wt_top, _wr, wb_bot = win_rect_snap
                             if live_bb.bottom < wt_top + 60 or live_bb.top > wb_bot - 15:
-                                self._dismiss_requested.emit()
+                                self._dismiss_requested.emit(gen_snap)
                     finally:
                         self._drift_checking = False
 
@@ -386,46 +401,98 @@ class TeachOverlayWindow(QWidget):
         except Exception:
             return True
 
+    def _get_bar_local_rect(self) -> QRectF | None:
+        """Return the Floating Bar's logical QRectF on this overlay so callout cards avoid overlapping it."""
+        if not IS_WINDOWS or not self._bar_hwnd:
+            return None
+        _t, br = _get_window_title_and_rect(self._bar_hwnd)
+        if br is None:
+            return None
+        dpr = max(1.0, float(self.devicePixelRatioF() or 1.0))
+        origin = self.geometry().topLeft()
+        l, t, r, b = br
+        if r <= l or b <= t:
+            return None
+        return QRectF(
+            (l / dpr) - origin.x() - 8.0,
+            (t / dpr) - origin.y() - 8.0,
+            ((r - l) / dpr) + 16.0,
+            ((b - t) / dpr) + 16.0,
+        )
+
     def _choose_anchor_and_direction(
         self,
         local_rect: QRectF,
         card_w: float,
         card_h: float,
         arrow_len: float,
+        avoid_rect: QRectF | None = None,
     ) -> tuple[QPointF, QPointF, QRectF, str]:
-        """Pick the cleanest side (right, left, bottom, top) so curved arrow & card never clip."""
+        """Pick the cleanest side (right, left, bottom, top) so curved arrow & card never clip
+        screen edges AND never overlap the bottom-right Floating Bar."""
         w = float(self.width())
         h = float(self.height())
         margin = 18.0
         gap = 10.0
+
+        # Giant whole-page container fallback (>75% width and >65% height): point to top-center
+        if local_rect.width() > w * 0.75 and local_rect.height() > h * 0.65:
+            tip = QPointF(local_rect.center().x(), max(margin, local_rect.top() + 18.0))
+            tail = QPointF(tip.x() + 14.0, tip.y() + arrow_len)
+            cx = max(margin, min(tail.x() - card_w / 2.0, w - card_w - margin))
+            cy = max(margin, min(tail.y(), h - card_h - margin))
+            return tip, tail, QRectF(cx, cy, card_w, card_h), "bottom"
+
+        candidates: list[tuple[bool, QPointF, QPointF, QRectF, str]] = []
 
         # 1. Right side -> curved arrow sweeps in from right pointing left
         if local_rect.right() + gap + arrow_len + card_w + margin <= w:
             tip = QPointF(local_rect.right() + gap, local_rect.center().y())
             tail = QPointF(tip.x() + arrow_len, tip.y() - 10.0)
             cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
-            return tip, tail, QRectF(tail.x(), cy, card_w, card_h), "right"
+            cr = QRectF(tail.x(), cy, card_w, card_h)
+            candidates.append((True, tip, tail, cr, "right"))
 
         # 2. Left side -> curved arrow sweeps in from left pointing right
         if local_rect.left() - gap - arrow_len - card_w - margin >= 0:
             tip = QPointF(local_rect.left() - gap, local_rect.center().y())
             tail = QPointF(tip.x() - arrow_len, tip.y() - 10.0)
             cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
-            return tip, tail, QRectF(tail.x() - card_w, cy, card_w, card_h), "left"
+            cr = QRectF(tail.x() - card_w, cy, card_w, card_h)
+            candidates.append((True, tip, tail, cr, "left"))
 
         # 3. Below -> curved arrow sweeps up from below
         if local_rect.bottom() + gap + arrow_len + card_h + margin <= h:
             tip = QPointF(local_rect.center().x(), local_rect.bottom() + gap)
             tail = QPointF(tip.x() + 14.0, tip.y() + arrow_len)
             cx = max(margin, min(tail.x() - card_w / 2.0, w - card_w - margin))
-            return tip, tail, QRectF(cx, tail.y(), card_w, card_h), "bottom"
+            cr = QRectF(cx, tail.y(), card_w, card_h)
+            candidates.append((True, tip, tail, cr, "bottom"))
 
         # 4. Above -> curved arrow sweeps down from above
-        tip = QPointF(local_rect.center().x(), max(margin + arrow_len + card_h, local_rect.top() - gap))
-        tail = QPointF(tip.x() + 14.0, tip.y() - arrow_len)
-        cx = max(margin, min(tail.x() - card_w / 2.0, w - card_w - margin))
-        cy = max(margin, tail.y() - card_h)
-        return tip, tail, QRectF(cx, cy, card_w, card_h), "top"
+        fits_above = local_rect.top() - gap - arrow_len - card_h - margin >= 0
+        tip_a = QPointF(
+            local_rect.center().x(),
+            max(margin + arrow_len + card_h, local_rect.top() - gap),
+        )
+        tail_a = QPointF(tip_a.x() + 14.0, tip_a.y() - arrow_len)
+        cx_a = max(margin, min(tail_a.x() - card_w / 2.0, w - card_w - margin))
+        cy_a = max(margin, tail_a.y() - card_h)
+        cr_a = QRectF(cx_a, cy_a, card_w, card_h)
+        candidates.append((fits_above, tip_a, tail_a, cr_a, "top"))
+
+        # Prefer candidates that fit cleanly AND do not collide with the Floating Bar
+        for fits, tip, tail, cr, side in candidates:
+            if fits and (avoid_rect is None or not cr.intersects(avoid_rect)):
+                return tip, tail, cr, side
+        for fits, tip, tail, cr, side in candidates:
+            if fits:
+                return tip, tail, cr, side
+        for _fits, tip, tail, cr, side in candidates:
+            if avoid_rect is None or not cr.intersects(avoid_rect):
+                return tip, tail, cr, side
+        _f, tip, tail, cr, side = candidates[-1]
+        return tip, tail, cr, side
 
     def paintEvent(self, _event) -> None:  # noqa: N802
         painter = QPainter(self)
@@ -493,35 +560,41 @@ class TeachOverlayWindow(QWidget):
                 painter.setPen(QPen(QBrush(ring_grad), 1.8))
                 painter.drawRoundedRect(halo_rect, 8.0, 8.0)
 
-            # Measure typography generously so body text NEVER clips or collides with the bottom hint
+            # Measure typography generously with exact float point sizes so body text NEVER clips at 125%/150% DPI
             title_text = (step.title or f"Step {step.step_number}").strip()
             body_text = (step.instruction or "").strip()
-            title_font = QFont("Segoe UI", 9.5, QFont.Weight.DemiBold)
-            body_font = QFont("Segoe UI", 8.8)
-            hint_font = QFont("Segoe UI", 7.2)
+            title_font = QFont("Segoe UI")
+            title_font.setPointSizeF(9.5)
+            title_font.setWeight(QFont.Weight.DemiBold)
+            body_font = QFont("Segoe UI")
+            body_font.setPointSizeF(8.8)
+            hint_font = QFont("Segoe UI")
+            hint_font.setPointSizeF(7.2)
             fm_t = QFontMetrics(title_font)
             fm_b = QFontMetrics(body_font)
 
-            max_text_w = 320.0
-            t_w = min(max_text_w, float(fm_t.horizontalAdvance(title_text)))
-            b_w = min(max_text_w, float(fm_b.horizontalAdvance(body_text))) if body_text else 0.0
-            content_w = max(180.0, t_w, b_w)
+            max_text_w = 324.0
+            t_w = min(max_text_w, float(fm_t.horizontalAdvance(title_text)) + 6.0)
+            b_w = min(max_text_w, float(fm_b.horizontalAdvance(body_text)) + 6.0) if body_text else 0.0
+            content_w = max(192.0, t_w, b_w)
             card_w = content_w + 58.0
+            draw_tw = int(card_w - 56.0)
 
             if body_text:
                 body_rect_calc = fm_b.boundingRect(
-                    QRect(0, 0, int(content_w), 800),
+                    QRect(0, 0, max(120, draw_tw - 4), 1000),
                     Qt.TextFlag.TextWordWrap,
                     body_text,
                 )
-                body_h = min(220.0, float(body_rect_calc.height()) + 10.0)
+                body_h = min(240.0, float(body_rect_calc.height()) + 14.0)
             else:
                 body_h = 0.0
-            card_h = max(58.0, 34.0 + body_h + 24.0)
+            card_h = max(60.0, 35.0 + body_h + 25.0)
             arrow_len = 52.0
 
+            bar_avoid = self._get_bar_local_rect()
             base_tip, base_tail, card_rect, side = self._choose_anchor_and_direction(
-                local_rect, card_w, card_h, arrow_len
+                local_rect, card_w, card_h, arrow_len, avoid_rect=bar_avoid
             )
 
             dx = base_tip.x() - base_tail.x()
@@ -609,12 +682,13 @@ class TeachOverlayWindow(QWidget):
             # 4. Sleek dark obsidian-violet tech callout card with subtle purple rim glow
             card_shifted = card_rect.translated(ux * (-slide_offset * 0.4), uy * (-slide_offset * 0.4))
 
-            for spread, dy_sh, alpha in ((12.0, 5.0, 24), (6.0, 3.0, 44), (2.5, 1.5, 62)):
+            for spread, dy_sh, alpha in ((10.0, 4.0, 22), (5.0, 2.5, 40), (2.0, 1.2, 58)):
+                r_sh = 13.0 + spread * 0.5
                 sh_path = QPainterPath()
                 sh_path.addRoundedRect(
-                    card_shifted.adjusted(-spread / 2, dy_sh, spread / 2, dy_sh + spread / 2),
-                    14.0,
-                    14.0,
+                    card_shifted.adjusted(-spread * 0.5, dy_sh - spread * 0.15, spread * 0.5, dy_sh + spread * 0.5),
+                    r_sh,
+                    r_sh,
                 )
                 painter.setPen(Qt.PenStyle.NoPen)
                 painter.setBrush(QBrush(QColor(8, 5, 18, alpha)))

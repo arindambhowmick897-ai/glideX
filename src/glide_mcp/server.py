@@ -875,9 +875,8 @@ class GlideSessionController:
         if not perm.allowed:
             return {"shown": False, "ask_user_first": perm.ask_user_first, "reason": perm.reason}
 
-        el_map = {
-            e.id: e for e in (self._last_snapshot.elements if self._last_snapshot else [])
-        }
+        snap_elements = list(self._last_snapshot.elements) if self._last_snapshot else []
+        el_map = {e.id: e for e in snap_elements}
         resolved_steps: list[TeachStep] = []
         for i, raw in enumerate(steps, start=1):
             instr = str(
@@ -901,6 +900,23 @@ class GlideSessionController:
             elif raw.get("x") is not None and raw.get("y") is not None:
                 cx, cy = int(raw["x"]), int(raw["y"])
                 bbox = BoundingBox(left=cx - 24, top=cy - 14, right=cx + 24, bottom=cy + 14)
+            elif target_name and snap_elements:
+                # Fuzzy glyph-stripped match against current top-viewport snapshot when element_id was omitted
+                from glide_mcp.perception.hittest import is_element_match
+
+                tn_low = target_name.lower()
+                exact_match = next(
+                    (e for e in snap_elements if e.name and e.name.strip().lower() == tn_low),
+                    None,
+                )
+                fuzzy_match = exact_match or next(
+                    (e for e in snap_elements if e.name and is_element_match(target_name, e.name)),
+                    None,
+                )
+                if fuzzy_match is not None:
+                    bbox = fuzzy_match.bbox
+                    if not eid:
+                        eid = fuzzy_match.id
 
             resolved_steps.append(
                 TeachStep(
@@ -924,10 +940,15 @@ class GlideSessionController:
         )
 
         self.memory.record_step(f"Displayed {len(resolved_steps)} Teach Mode step(s)")
+        immediate_arrows = sum(1 for s in resolved_steps if s.bbox is not None)
+        dynamic_arrows = sum(
+            1 for s in resolved_steps if s.bbox is not None or bool(s.target_name)
+        )
         return {
             "shown": True,
             "steps_rendered": len(resolved_steps),
-            "arrows_resolved": sum(1 for s in resolved_steps if s.bbox is not None),
+            "arrows_resolved": dynamic_arrows,
+            "arrows_immediate": immediate_arrows,
             "rolling_summary": self.memory.build_summary().summary_text,
         }
 
@@ -976,6 +997,21 @@ class GlideSessionController:
         self.ipc.broadcast({"type": "clear_teach_overlay"})
         self.ipc.broadcast({"type": "task_state", "running": True})
 
+        # Ensure the taught window is raised to the foreground before mouse-wheel scanning
+        # (e.g. right after the user typed their prompt inside the glideX Floating Bar!)
+        if target_win.hwnd:
+            self.executor.run_batch(
+                steps=[ActionStep(action=ActionType.FOCUS, target_hwnd=target_win.hwnd, wait_ms=60)],
+                initial_snapshot=self._last_snapshot,
+                stop_on_failure=False,
+                skip_post_snapshot=True,
+            )
+        # Re-read fresh window center in case window state updated on focus
+        refreshed_win = self._window_lookup_fn(target_win.hwnd) if target_win.hwnd else None
+        if refreshed_win is not None:
+            target_win = refreshed_win
+            cx, cy = target_win.rect.center
+
         seen_keys: set[tuple[str, str]] = set()
         sections: list[dict[str, Any]] = []
         interactive_controls: list[dict[str, Any]] = []
@@ -993,15 +1029,18 @@ class GlideSessionController:
             "Toggle",
         }
 
-        def _collect(snap: UISnapshot, viewport_idx: int) -> tuple[list[str], set[tuple[str, str]]]:
-            viewport_sigs: set[tuple[str, str]] = set()
+        def _collect(
+            snap: UISnapshot, viewport_idx: int
+        ) -> tuple[list[str], dict[tuple[str, str], int]]:
+            pos_map: dict[tuple[str, str], int] = {}
             new_items: list[str] = []
             for el in snap.elements:
                 name = (el.name or "").strip()
                 if not name:
                     continue
                 sig = (el.role, name)
-                viewport_sigs.add(sig)
+                if sig not in pos_map:
+                    pos_map[sig] = int(el.bbox.top)
                 if sig in seen_keys:
                     continue
                 seen_keys.add(sig)
@@ -1016,17 +1055,34 @@ class GlideSessionController:
                     )
             if new_items:
                 sections.append({"viewport": viewport_idx, "new_items": new_items[:45]})
-            return new_items, viewport_sigs
+            return new_items, pos_map
+
+        def _did_viewport_move(
+            prev_m: dict[tuple[str, str], int], cur_m: dict[tuple[str, str], int]
+        ) -> bool:
+            if set(prev_m) != set(cur_m):
+                return True
+            return any(abs(cur_m[k] - prev_m[k]) >= 10 for k in cur_m)
+
+        def _is_only_sticky_chrome(
+            cur_m: dict[tuple[str, str], int], init_m: dict[tuple[str, str], int]
+        ) -> bool:
+            if not cur_m or len(cur_m) >= len(init_m):
+                return False
+            return all(k in init_m and abs(cur_m[k] - init_m[k]) <= 8 for k in cur_m)
 
         scrolls_performed = 0
+        effective_down_scrolls = 0
         returned = False
         cur_snap = self._capture_snapshot_internal(target_win)
         self._last_snapshot = cur_snap
         page_url = cur_snap.page_url
-        _new0, prev_sigs = _collect(cur_snap, 0)
+        _new0, initial_pos_map = _collect(cur_snap, 0)
+        prev_pos_map = initial_pos_map
 
         try:
             stale_scrolls = 0
+            unchanged_streak = 0
             for idx in range(1, clamped_scrolls + 1):
                 if self.policy.is_killed or self.policy.is_paused:
                     break
@@ -1037,7 +1093,7 @@ class GlideSessionController:
                             x=cx,
                             y=cy,
                             scroll_delta=step_delta,
-                            wait_ms=180,
+                            wait_ms=310,
                         )
                     ],
                     initial_snapshot=cur_snap,
@@ -1052,27 +1108,50 @@ class GlideSessionController:
                 cur_snap = post_snap
                 if not page_url and cur_snap.page_url:
                     page_url = cur_snap.page_url
-                new_items, cur_sigs = _collect(cur_snap, idx)
-                if cur_sigs == prev_sigs:
-                    break
-                if not new_items:
-                    stale_scrolls += 1
-                    if stale_scrolls >= 2:
+                new_items, cur_pos_map = _collect(cur_snap, idx)
+
+                only_sticky = _is_only_sticky_chrome(cur_pos_map, initial_pos_map)
+                moved = _did_viewport_move(prev_pos_map, cur_pos_map)
+
+                if not moved and not only_sticky:
+                    unchanged_streak += 1
+                    # If UIA tree didn't move at all, wait briefly once in case browser smooth-scroll
+                    # accessibility flush lagged; if still unchanged, we hit true bottom of page!
+                    if unchanged_streak == 1:
+                        time.sleep(0.12)
+                        recheck_snap = self._capture_snapshot_internal(target_win)
+                        re_new, re_pos_map = _collect(recheck_snap, idx)
+                        if _did_viewport_move(prev_pos_map, re_pos_map):
+                            cur_snap = recheck_snap
+                            cur_pos_map = re_pos_map
+                            new_items.extend(re_new)
+                            unchanged_streak = 0
+                            moved = True
+                    if not moved:
                         break
                 else:
+                    unchanged_streak = 0
+                effective_down_scrolls += 1
+
+                if not new_items and not only_sticky:
+                    stale_scrolls += 1
+                    if stale_scrolls >= 4:
+                        break
+                elif new_items:
                     stale_scrolls = 0
-                prev_sigs = cur_sigs
+                prev_pos_map = cur_pos_map
 
             if return_to_top and scrolls_performed > 0 and not self.policy.is_killed and not self.policy.is_paused:
+                up_count = max(1, effective_down_scrolls)
                 up_steps = [
                     ActionStep(
                         action=ActionType.SCROLL,
                         x=cx,
                         y=cy,
                         scroll_delta=abs(step_delta),
-                        wait_ms=40,
+                        wait_ms=95,
                     )
-                    for _ in range(scrolls_performed)
+                    for _ in range(up_count)
                 ]
                 up_res, top_snap = self.executor.run_batch(
                     steps=up_steps,
@@ -1083,6 +1162,34 @@ class GlideSessionController:
                 returned = bool(up_res.success)
                 if top_snap is not None:
                     cur_snap = top_snap
+
+                # Guarantee deterministic return to exact scrollY == 0 (checking actual Y positions!):
+                top_pos_map: dict[tuple[str, str], int] = {}
+                for el in cur_snap.elements:
+                    nm = (el.name or "").strip()
+                    if nm and (el.role, nm) not in top_pos_map:
+                        top_pos_map[(el.role, nm)] = int(el.bbox.top)
+
+                at_true_top = (
+                    set(top_pos_map) == set(initial_pos_map)
+                    and all(abs(top_pos_map[k] - initial_pos_map[k]) <= 12 for k in top_pos_map)
+                )
+                if initial_pos_map and not at_true_top:
+                    home_res, home_snap = self.executor.run_batch(
+                        steps=[
+                            ActionStep(
+                                action=ActionType.HOTKEY,
+                                keys=["ctrl", "home"],
+                                wait_ms=280,
+                            )
+                        ],
+                        initial_snapshot=cur_snap,
+                        stop_on_failure=False,
+                        skip_post_snapshot=False,
+                    )
+                    if home_res.success and home_snap is not None:
+                        cur_snap = home_snap
+                        returned = True
         finally:
             self.ipc.broadcast({"type": "task_state", "running": False})
 

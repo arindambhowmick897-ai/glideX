@@ -93,6 +93,24 @@ RESTRICTED_TITLE_KEYWORDS: tuple[str, ...] = (
     "confirm payment",
 )
 
+# Read-only viewport navigation hotkeys allowed in TEACH mode (for deterministic return-to-top/page scan)
+SAFE_TEACH_NAV_HOTKEYS: frozenset[tuple[str, ...]] = frozenset(
+    {
+        ("home",),
+        ("end",),
+        ("pageup",),
+        ("pgup",),
+        ("pagedown",),
+        ("pgdn",),
+        ("up",),
+        ("down",),
+        ("ctrl", "home"),
+        ("control", "home"),
+        ("ctrl", "end"),
+        ("control", "end"),
+    }
+)
+
 # Destructive hotkeys that ask for explicit confirmation
 DESTRUCTIVE_HOTKEYS: frozenset[frozenset[str]] = frozenset(
     {
@@ -323,19 +341,24 @@ class SecurityPolicyEngine:
                     self._kill_reason = "Mouse corner failsafe triggered (top-left corner)"
                     return PolicyDecision(False, self._kill_reason)
 
-            # Teach mode allows safe read/explore actions (scroll, click, move, focus, wait)
-            # so the agent can explore a website/app live while demonstrating it, but blocks
-            # arbitrary typing and OS hotkeys (switch to ACT mode to type/edit).
-            if self._mode == SessionMode.TEACH and step.action in (
-                ActionType.TYPE_TEXT,
-                ActionType.HOTKEY,
-                ActionType.RIGHT_CLICK,
-            ):
-                return PolicyDecision(
-                    False,
-                    f"Blocked '{step.action.value}' in TEACH mode: Teach mode allows scroll/click "
-                    "exploration only. Switch to ACT mode to type or run hotkeys.",
-                )
+            # Teach mode allows safe read/explore actions (scroll, click, move, focus, wait,
+            # and read-only viewport scroll keys like Ctrl+Home / PageDown) so the agent can
+            # explore a website/app live while demonstrating it, but blocks typing & arbitrary hotkeys.
+            if self._mode == SessionMode.TEACH:
+                if step.action in (ActionType.TYPE_TEXT, ActionType.RIGHT_CLICK):
+                    return PolicyDecision(
+                        False,
+                        f"Blocked '{step.action.value}' in TEACH mode: Teach mode allows scroll/click "
+                        "exploration only. Switch to ACT mode to type or run hotkeys.",
+                    )
+                if step.action == ActionType.HOTKEY:
+                    norm_keys = tuple(k.strip().lower() for k in (step.keys or []) if k.strip())
+                    if norm_keys not in SAFE_TEACH_NAV_HOTKEYS:
+                        return PolicyDecision(
+                            False,
+                            "Blocked 'hotkey' in TEACH mode: only viewport scroll keys (Home/End/PageUp/PageDown) "
+                            "are allowed in Teach mode. Switch to ACT mode to run app hotkeys.",
+                        )
 
         # Check whether the active on-screen window is Banking or WhatsApp (LLM allow_destructive
         # alone CANNOT bypass restricted Banking/WhatsApp — requires human orb confirmation!)

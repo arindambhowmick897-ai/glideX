@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+import re
 from enum import Enum
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field, model_validator
+
+_LEADING_STEP_PREFIX_RE = re.compile(
+    r"^\s*(?:step\s*\d+\s*[:.\-—–)]\s*|\d+\s*[.)\-—–:]\s*)+",
+    re.IGNORECASE,
+)
 
 
 class SessionMode(str, Enum):
@@ -184,7 +190,18 @@ class TeachStep(BaseModel):
     bbox: BoundingBox | None = None
     title: str = ""
     instruction: str
-    accent_color: str = "#A855F7"  # Subtle tech-purple accent for Teach highlights
+    accent_color: str = "#9333EA"  # Subtle tech-purple accent for Teach highlights
+
+    @model_validator(mode="after")
+    def _strip_duplicate_step_prefixes(self) -> TeachStep:
+        if self.title:
+            cleaned_title = _LEADING_STEP_PREFIX_RE.sub("", self.title).strip()
+            self.title = cleaned_title or self.title.strip()
+        if self.instruction:
+            cleaned_instr = _LEADING_STEP_PREFIX_RE.sub("", self.instruction).strip()
+            if cleaned_instr:
+                self.instruction = cleaned_instr
+        return self
 
 
 class RollingSummary(BaseModel):

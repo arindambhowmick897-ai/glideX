@@ -15,7 +15,13 @@ import sys
 from dataclasses import dataclass
 
 from glide_mcp.models import BoundingBox, WindowInfo
-from glide_mcp.perception.uia import _UIA_CTYPE_TO_NAME, ROLE_SHORT_NAMES, _get_thread_uia_client
+from glide_mcp.perception.uia import (
+    _UIA_CTYPE_TO_NAME,
+    INTERACTIVE_ROLES,
+    ROLE_SHORT_NAMES,
+    _get_thread_uia_client,
+    strip_icon_glyphs,
+)
 from glide_mcp.perception.windows import get_window_info
 from glide_mcp.security import SecurityPolicyEngine
 
@@ -24,9 +30,13 @@ IS_WINDOWS = sys.platform == "win32"
 if IS_WINDOWS:
     _user32 = ctypes.windll.user32
     _GA_ROOT = 2
+    _MOUSEEVENTF_WHEEL = 0x0800
+    _WHEEL_DELTA = 120
 else:
     _user32 = None
     _GA_ROOT = 2
+    _MOUSEEVENTF_WHEEL = 0x0800
+    _WHEEL_DELTA = 120
 
 
 @dataclass
@@ -38,6 +48,11 @@ class HitTestResult:
     process_name: str = ""
     element_role: str = ""
     element_name: str = ""
+
+
+def _norm_label(text: str | None) -> str:
+    """Lowercase, icon-glyph-stripped, whitespace-collapsed label for resilient UIA matching."""
+    return strip_icon_glyphs(text).lower()
 
 
 def hit_test_point(x: int, y: int, policy: SecurityPolicyEngine | None = None) -> HitTestResult:
@@ -68,7 +83,7 @@ def hit_test_point(x: int, y: int, policy: SecurityPolicyEngine | None = None) -
             ctype_id = int(uia_el.CurrentControlType)
             ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
             el_role = ROLE_SHORT_NAMES.get(ctype_name, ctype_name.replace("Control", ""))
-            el_name = " ".join((uia_el.CurrentName or "").split())
+            el_name = strip_icon_glyphs(uia_el.CurrentName)
     except Exception:
         pass
 
@@ -81,13 +96,103 @@ def hit_test_point(x: int, y: int, policy: SecurityPolicyEngine | None = None) -
     )
 
 
+def _role_matches(ctype_id: int, expected_role: str | None) -> bool:
+    if not expected_role:
+        return True
+    ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
+    short_role = ROLE_SHORT_NAMES.get(ctype_name, ctype_name.replace("Control", ""))
+    return not short_role or short_role.lower() == expected_role.lower()
+
+
+def _find_uia_element_resilient(
+    uia,
+    cache_req,
+    not_offscreen_cond,
+    root,
+    expected_name: str,
+    expected_role: str | None = None,
+    allow_offscreen: bool = False,
+):
+    """Locate a UIA element inside `root` by exact Name first, then glyph-stripped/substring
+    fallback via `FindAllBuildCache` so FontAwesome icons (e.g. `\\uf105`) never break matching."""
+    # 1. Fast native C++ exact Name lookup
+    try:
+        name_cond = uia.CreatePropertyCondition(30005, expected_name)
+        found = root.FindFirst(4, name_cond)
+        if found is not None:
+            if _role_matches(int(found.CurrentControlType), expected_role):
+                if allow_offscreen:
+                    return found
+                r = found.CurrentBoundingRectangle
+                if r.right > r.left and r.bottom > r.top and not bool(found.CurrentIsOffscreen):
+                    return found
+    except Exception:
+        pass
+
+    # 2. Resilient glyph-stripped / case-insensitive / substring fallback via single batch COM call
+    norm_exp = _norm_label(expected_name)
+    if not norm_exp:
+        return None
+
+    cond = uia.CreateTrueCondition() if allow_offscreen else not_offscreen_cond
+    arr = root.FindAllBuildCache(4, cond, cache_req)
+    if not arr:
+        return None
+
+    count = min(int(arr.Length), 1600)
+    best_el = None
+    best_score: tuple[int, int, int, int] | None = None
+
+    for idx in range(count):
+        try:
+            el = arr.GetElement(idx)
+            raw_name = el.CachedName
+            if not raw_name:
+                continue
+            norm_cand = _norm_label(raw_name)
+            if not norm_cand:
+                continue
+
+            ctype_id = int(el.CachedControlType)
+            if not _role_matches(ctype_id, expected_role):
+                continue
+
+            if norm_cand == norm_exp:
+                match_tier = 0
+            elif len(norm_exp) >= 3 and norm_exp in norm_cand:
+                match_tier = 1
+            elif len(norm_cand) >= 5 and norm_cand in norm_exp:
+                match_tier = 2
+            else:
+                continue
+
+            ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
+            is_inter = 0 if ctype_name in INTERACTIVE_ROLES and ctype_name != "DocumentControl" else 1
+            is_off = 1 if bool(el.CachedIsOffscreen) else 0
+            if not allow_offscreen:
+                r = el.CachedBoundingRectangle
+                if is_off or r.right <= r.left or r.bottom <= r.top:
+                    continue
+            len_diff = abs(len(norm_cand) - len(norm_exp))
+            score = (match_tier, is_inter, is_off, len_diff)
+            if best_score is None or score < best_score:
+                best_score = score
+                best_el = el
+                if score == (0, 0, 0, 0):
+                    break
+        except Exception:
+            continue
+
+    return best_el
+
+
 def relocate_element_in_window(
     hwnd: int,
     expected_name: str,
     expected_role: str | None = None,
     hard_timeout_s: float = 0.45,
 ) -> BoundingBox | None:
-    """Find an element by exact name anywhere inside `hwnd` via native C++ UIA FindFirst (~15-40ms).
+    """Find an element by exact or glyph-stripped name anywhere inside `hwnd` (~15-45ms).
 
     Not limited to the top-80 snapshot budget, and guarded by a hard wall-clock timeout so
     it can never stall on huge virtual grids or OneDrive trees.
@@ -101,24 +206,18 @@ def relocate_element_in_window(
 
     def _worker() -> None:
         try:
-            uia, _cr, _cond = _get_thread_uia_client()
+            uia, cr, cond = _get_thread_uia_client()
             root = uia.ElementFromHandle(int(hwnd))
             if root is None:
                 return
-            # UIA_NamePropertyId = 30005, TreeScope_Descendants = 4
-            name_cond = uia.CreatePropertyCondition(30005, expected_name)
-            found = root.FindFirst(4, name_cond)
+            found = _find_uia_element_resilient(
+                uia, cr, cond, root, expected_name, expected_role=expected_role, allow_offscreen=False
+            )
             if found is None:
                 return
             rect = found.CurrentBoundingRectangle
             if rect.right <= rect.left or rect.bottom <= rect.top:
                 return
-            if expected_role:
-                ctype_id = int(found.CurrentControlType)
-                ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
-                short_role = ROLE_SHORT_NAMES.get(ctype_name, ctype_name.replace("Control", ""))
-                if short_role and short_role.lower() != expected_role.lower():
-                    return
             result_box.append(
                 BoundingBox(
                     left=int(rect.left),
@@ -138,17 +237,139 @@ def relocate_element_in_window(
     return None
 
 
+def _get_viewport_bounds(uia, root, hwnd: int) -> tuple[int, int, int, int]:
+    """Return `(left, top, right, bottom)` of the scrollable DocumentControl (if browser) or window."""
+    try:
+        # UIA_ControlTypePropertyId = 30003, DocumentControl = 50030
+        doc_cond = uia.CreatePropertyCondition(30003, 50030)
+        doc = root.FindFirst(4, doc_cond)
+        if doc is not None:
+            dr = doc.CurrentBoundingRectangle
+            if (dr.right - dr.left) >= 240 and (dr.bottom - dr.top) >= 160:
+                return int(dr.left), int(dr.top), int(dr.right), int(dr.bottom)
+    except Exception:
+        pass
+    try:
+        wr = root.CurrentBoundingRectangle
+        if wr.right > wr.left and wr.bottom > wr.top:
+            return int(wr.left), int(wr.top), int(wr.right), int(wr.bottom)
+    except Exception:
+        pass
+    if IS_WINDOWS and _user32 is not None:
+        r = wt.RECT()
+        if _user32.GetWindowRect(int(hwnd), ctypes.byref(r)):
+            return int(r.left), int(r.top), int(r.right), int(r.bottom)
+    return 0, 0, 1920, 1080
+
+
+def _is_occluded_by_sticky_chrome(uia, target_rect, expected_name: str, vp_width: int) -> bool:
+    """Use live `ElementFromPoint` at the target center to detect if a sticky navbar/banner covers it."""
+    try:
+        cx = int((target_rect.left + target_rect.right) // 2)
+        cy = int((target_rect.top + target_rect.bottom) // 2)
+        hit = uia.ElementFromPoint(wt.POINT(cx, cy))
+        if hit is None:
+            return False
+        hit_name = _norm_label(hit.CurrentName)
+        exp_norm = _norm_label(expected_name)
+        if hit_name and exp_norm:
+            if hit_name == exp_norm or exp_norm in hit_name or (len(hit_name) >= 4 and hit_name in exp_norm):
+                return False
+        hr = hit.CurrentBoundingRectangle
+        tw = max(1, int(target_rect.right - target_rect.left))
+        hw = max(1, int(hr.right - hr.left))
+        # If ElementFromPoint hits a completely different named button/link OR a wide sticky bar
+        if hit_name and exp_norm and hit_name != exp_norm:
+            if abs(int(hr.top) - int(target_rect.top)) > 24 or hw > max(tw * 2.5, vp_width * 0.55):
+                return True
+            # Different sibling nav link right at the same y-band (e.g. sticky "Hardware" over "See Specifications")
+            return True
+        if hw > max(tw * 3.0, vp_width * 0.65) and int(hr.bottom - hr.top) <= 180:
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def _wait_for_scroll_and_settle(
+    el,
+    before_top: int,
+    start_timeout_s: float = 0.62,
+    settle_polls: int = 4,
+    interval_s: float = 0.045,
+):
+    """Two-phase smooth-scroll waiter for Chromium/Edge UIA:
+    1. Wait up to `start_timeout_s` for UIA `CurrentBoundingRectangle.top` to move by >8px away
+       from `before_top` (on `scroll-behavior: smooth` pages across 3000px, Chromium holds the
+       pre-scroll UIA rect for ~450-520ms and commits the new rect all at once when scroll ends;
+       on instant-scroll pages, it commits in ~45-90ms and exits Phase 1 immediately!).
+    2. Once real movement (>8px) is seen, wait until two consecutive polls stabilize within <=2px.
+    """
+    import time
+
+    t0 = time.monotonic()
+    cur = el.CurrentBoundingRectangle
+    moved = abs(int(cur.top) - int(before_top)) > 8
+    while not moved and (time.monotonic() - t0) < start_timeout_s:
+        time.sleep(interval_s)
+        cur = el.CurrentBoundingRectangle
+        if abs(int(cur.top) - int(before_top)) > 8:
+            moved = True
+            break
+
+    if not moved:
+        return cur
+
+    prev = cur
+    stable_hits = 0
+    for _ in range(settle_polls + 3):
+        time.sleep(interval_s)
+        cur = el.CurrentBoundingRectangle
+        if abs(int(cur.top) - int(prev.top)) <= 2 and abs(int(cur.left) - int(prev.left)) <= 2:
+            stable_hits += 1
+            if stable_hits >= 2:
+                return cur
+        else:
+            stable_hits = 0
+        prev = cur
+    return cur
+
+
+def _nudge_wheel_at(cx: int, cy: int, wheel_ticks: int) -> None:
+    """Send a synthetic mouse-wheel scroll nudge at `(cx, cy)` using Win32 SendInput."""
+    if not IS_WINDOWS or _user32 is None or wheel_ticks == 0:
+        return
+    import time
+    from glide_mcp.executor.actions import Win32InputDriver
+
+    try:
+        orig = wt.POINT()
+        has_orig = bool(_user32.GetCursorPos(ctypes.byref(orig)))
+        _user32.SetCursorPos(int(cx), int(cy))
+        time.sleep(0.006)
+        Win32InputDriver(smooth_mouse=False).scroll(int(cx), int(cy), int(wheel_ticks))
+        time.sleep(0.008)
+        if has_orig:
+            _user32.SetCursorPos(int(orig.x), int(orig.y))
+    except Exception:
+        pass
+
+
 def scroll_element_into_view_and_locate(
     hwnd: int,
     expected_name: str,
-    hard_timeout_s: float = 0.55,
+    expected_role: str | None = None,
+    hard_timeout_s: float = 2.8,
 ) -> BoundingBox | None:
-    """Find `expected_name` inside `hwnd`, call native UIA ScrollItemPattern.ScrollIntoView()
-    so the page scrolls back to that element, and return its fresh on-screen BoundingBox."""
+    """Find `expected_name` inside `hwnd` (even with FontAwesome icon glyphs), scroll it cleanly
+    into the unobstructed middle of the viewport (clearing sticky headers/footers!), wait for
+    smooth-scroll stabilization, and return its exact on-screen BoundingBox."""
     if not IS_WINDOWS or not hwnd or not expected_name:
         return None
     import threading
     import time
+
+    from glide_mcp.perception.windows import focus_window
 
     result_box: list[BoundingBox | None] = []
     done_evt = threading.Event()
@@ -157,26 +378,116 @@ def scroll_element_into_view_and_locate(
         try:
             import comtypes.client
 
-            uia, _cr, _cond = _get_thread_uia_client()
+            uia, cr, cond = _get_thread_uia_client()
             root = uia.ElementFromHandle(int(hwnd))
             if root is None:
                 return
-            name_cond = uia.CreatePropertyCondition(30005, expected_name)
-            found = root.FindFirst(4, name_cond)
+            found = _find_uia_element_resilient(
+                uia, cr, cond, root, expected_name, expected_role=expected_role, allow_offscreen=True
+            )
             if found is None:
                 return
-            # UIA_ScrollItemPatternId = 10017
+
+            vp_left, vp_top, vp_right, vp_bottom = _get_viewport_bounds(uia, root, int(hwnd))
+            vp_w = max(200, vp_right - vp_left)
+            vp_h = max(200, vp_bottom - vp_top)
+            vp_cx = (vp_left + vp_right) // 2
+            vp_cy = (vp_top + vp_bottom) // 2
+            sticky_clear_top = vp_top + min(215, int(vp_h * 0.24))
+            sticky_clear_bot = vp_bottom - min(85, int(vp_h * 0.10))
+            ideal_mid_y = (sticky_clear_top + sticky_clear_bot) // 2
+
+            rect = found.CurrentBoundingRectangle
+            is_off = bool(found.CurrentIsOffscreen)
+            has_rect = rect.right > rect.left and rect.bottom > rect.top
+            in_vp = (
+                not is_off
+                and has_rect
+                and int(rect.top) >= vp_top + 6
+                and int(rect.bottom) <= vp_bottom - 10
+            )
+
+            # Fast path: already comfortably visible in the viewport AND not covered by a sticky bar!
+            if in_vp and not _is_occluded_by_sticky_chrome(uia, rect, expected_name, vp_w):
+                if int(rect.top) >= sticky_clear_top or not _is_occluded_by_sticky_chrome(
+                    uia, rect, expected_name, vp_w
+                ):
+                    result_box.append(
+                        BoundingBox(
+                            left=int(rect.left),
+                            top=int(rect.top),
+                            right=int(rect.right),
+                            bottom=int(rect.bottom),
+                        )
+                    )
+                    return
+
+            # Ensure target window is visible at (vp_cx, vp_cy) before scrolling
+            if IS_WINDOWS and _user32 is not None:
+                pt_chk = wt.POINT(int(vp_cx), int(vp_cy))
+                ch = _user32.WindowFromPoint(pt_chk)
+                top_h = _user32.GetAncestor(ch, _GA_ROOT) if ch else 0
+                if int(top_h or 0) != int(hwnd):
+                    focus_window(int(hwnd))
+                    time.sleep(0.04)
+
+            # 1. Try native UIA ScrollItemPattern (10017) first
             try:
                 mod = comtypes.client.GetModule("UIAutomationCore.dll")
                 pat = found.GetCurrentPattern(10017)
-                if pat is not None:
+                if pat:
+                    before_scroll_top = int(rect.top)
                     scroll_item = pat.QueryInterface(mod.IUIAutomationScrollItemPattern)
                     scroll_item.ScrollIntoView()
-                    time.sleep(0.08)  # let browser repaint after scroll
+                    rect = _wait_for_scroll_and_settle(
+                        found, before_top=before_scroll_top, start_timeout_s=0.65
+                    )
             except Exception:
                 pass
+
+            # 2. Closed-loop proportional wheel centering & sticky-header clearance:
+            # Handles BOTH Chromium ScrollIntoView jamming elements under sticky headers AND
+            # smooth-scrolling/custom containers where ScrollIntoView leaves element off-screen!
+            for _ in range(4):
+                rect = found.CurrentBoundingRectangle
+                if rect.right <= rect.left or rect.bottom <= rect.top:
+                    break
+                r_top = int(rect.top)
+                r_bot = int(rect.bottom)
+                r_cy = (r_top + r_bot) // 2
+
+                too_high = r_top < sticky_clear_top or (
+                    r_top >= vp_top and _is_occluded_by_sticky_chrome(uia, rect, expected_name, vp_w)
+                )
+                too_low = r_bot > sticky_clear_bot and r_top > sticky_clear_top + 60
+
+                if not too_high and not too_low:
+                    break
+
+                if too_high:
+                    dist_px = max(140, ideal_mid_y - r_cy)
+                    ticks = max(3, min(12, dist_px // 95))
+                else:
+                    dist_px = max(140, r_cy - ideal_mid_y)
+                    ticks = -max(3, min(12, dist_px // 95))
+
+                old_top = r_top
+                _nudge_wheel_at(vp_cx, vp_cy, wheel_ticks=ticks)
+                rect = _wait_for_scroll_and_settle(
+                    found, before_top=old_top, start_timeout_s=0.55
+                )
+                if abs(int(rect.top) - old_top) <= 4:
+                    # Element is fixed/sticky itself or page reached hard scroll boundary
+                    break
+
             rect = found.CurrentBoundingRectangle
-            if rect.right > rect.left and rect.bottom > rect.top:
+            # Never return an off-viewport rect (prevents arrows pointing at taskbar or tab strip!)
+            if (
+                rect.right > rect.left
+                and rect.bottom > rect.top
+                and int(rect.bottom) > vp_top + 8
+                and int(rect.top) < vp_bottom - 8
+            ):
                 result_box.append(
                     BoundingBox(
                         left=int(rect.left),
@@ -191,15 +502,15 @@ def scroll_element_into_view_and_locate(
             done_evt.set()
 
     threading.Thread(target=_worker, daemon=True).start()
-    if done_evt.wait(timeout=max(0.2, hard_timeout_s)) and result_box:
+    if done_evt.wait(timeout=max(0.25, hard_timeout_s)) and result_box:
         return result_box[0]
     return None
 
 
 def is_element_match(expected_name: str, actual_name: str) -> bool:
     """Fuzzy match between expected UIA element name and live ElementFromPoint name."""
-    exp = " ".join((expected_name or "").strip().lower().split())
-    act = " ".join((actual_name or "").strip().lower().split())
+    exp = _norm_label(expected_name)
+    act = _norm_label(actual_name)
     if not exp:
         return True
     if not act:

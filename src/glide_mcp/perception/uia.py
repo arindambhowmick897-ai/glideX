@@ -8,6 +8,7 @@ across deep trees (Chrome, Electron, VS Code, Office, WinUI) in a SINGLE COM cal
 from __future__ import annotations
 
 import contextlib
+import re
 import sys
 import threading
 import time
@@ -16,6 +17,16 @@ from dataclasses import dataclass
 from glide_mcp.models import BoundingBox, UIElement, UISnapshot, WindowInfo
 from glide_mcp.perception.web_reader import normalize_browser_url
 from glide_mcp.security import redact_secrets
+
+# Strip FontAwesome / Material / NerdFont Private Use Area icon glyphs & zero-width markers
+_ICON_GLYPH_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U0010ffff\u200b-\u200f\ufeff]")
+
+
+def strip_icon_glyphs(text: str | None) -> str:
+    """Remove invisible/icon-font Private Use Area glyphs (e.g. \\uf105, \\uf05a) and normalize spaces."""
+    if not text:
+        return ""
+    return " ".join(_ICON_GLYPH_RE.sub(" ", text).split())
 
 # Windows UIA ControlType IDs (from UIAutomationClient.h)
 _UIA_CTYPE_TO_NAME: dict[int, str] = {
@@ -173,8 +184,8 @@ def prune_uia_nodes(
             pruned += 1
             continue
 
-        clean_name = redact_secrets(" ".join((node.name or "").split())) or ""
-        clean_val = redact_secrets(" ".join(node.value.split())) if node.value else None
+        clean_name = redact_secrets(strip_icon_glyphs(node.name)) or ""
+        clean_val = redact_secrets(strip_icon_glyphs(node.value)) if node.value else None
 
         if not is_interactive and not clean_name and not clean_val:
             pruned += 1
