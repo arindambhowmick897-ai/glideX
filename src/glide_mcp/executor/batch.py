@@ -99,8 +99,15 @@ class BatchExecutor:
         hit = self._hittest_fn(xy[0], xy[1])
         # 1. Occlusion check: a notification toast or popup window slid over (x, y)
         if hit.root_hwnd and hit.root_hwnd != expected_window.hwnd:
-            # Skip false alarm if it's our own Glide bar or same PID popup menu
-            if not hit.window_title.startswith(("glideX Floating Bar", "Glide MCP")):
+            same_process_flyout = bool(
+                hit.process_name
+                and expected_window.process_name
+                and hit.process_name.strip().lower() == expected_window.process_name.strip().lower()
+            )
+            # Allow our own Glide bar AND same-process dropdown/ribbon/brush flyout popups!
+            if not same_process_flyout and not hit.window_title.startswith(
+                ("glideX Floating Bar", "Glide MCP")
+            ):
                 return (
                     None,
                     f"Pre-click occlusion detected at {xy}: covered by "
@@ -369,9 +376,17 @@ class BatchExecutor:
                             proc = (now_win.process_name or "").strip().lower()
                             title = (now_win.title or "").strip().lower()
                             is_empty_rect = now_win.rect.width <= 0 or now_win.rect.height <= 0
+                            is_office_or_app_splash = title.startswith(
+                                ("opening - ", "starting - ", "loading - ")
+                            ) or (
+                                proc in ("powerpnt.exe", "winword.exe", "excel.exe", "onenote.exe")
+                                and now_win.rect.width < 600
+                                and now_win.rect.height < 420
+                            )
                             is_transient_shell = (
                                 proc in transient_procs
                                 or is_empty_rect
+                                or is_office_or_app_splash
                                 or (
                                     proc == "explorer.exe"
                                     and title in ("", "explorer.exe", "search", "program manager", "start")

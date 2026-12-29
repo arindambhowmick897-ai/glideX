@@ -1045,10 +1045,13 @@ class GlideFloatingBar(QWidget):
             self._teach_overlay.clear_steps()
             hwnd_snap = self._teach_target_hwnd
             name_snap = step.target_name
+            hint_bb = step.bbox
             step_copy = step.model_copy()
 
             def _resolve_async() -> None:
-                fresh_bb = scroll_element_into_view_and_locate(hwnd_snap, name_snap)
+                fresh_bb = scroll_element_into_view_and_locate(
+                    hwnd_snap, name_snap, hint_bbox=hint_bb
+                )
                 if fresh_bb is not None:
                     step_copy.bbox = fresh_bb
                 self.teach_arrow_ready.emit(req_seq, step_copy)

@@ -57,7 +57,7 @@ from glide_mcp.perception.screen import (
     capture_compact_jpeg_base64,
     capture_window_region,
 )
-from glide_mcp.perception.uia import extract_uia_snapshot
+from glide_mcp.perception.uia import extract_uia_snapshot, is_browser_process
 from glide_mcp.perception.web_reader import fetch_page_summary as _fetch_page_summary_impl
 from glide_mcp.perception.windows import (
     focus_window,
@@ -260,9 +260,10 @@ class GlideSessionController:
             return fg
         if self.policy.approved_window is not None:
             refreshed = self._window_lookup_fn(self.policy.approved_window.hwnd)
-            if refreshed is not None:
+            if refreshed is not None and refreshed.is_visible and refreshed.rect.width > 0:
                 return refreshed
-            return self.policy.approved_window
+            # Approved hwnd closed (e.g. Office splash window transitioned to main editor) -> clear stale ref
+            self.policy.revoke_window()
         windows = self._window_list_fn()
         return windows[0] if windows else None
 
@@ -270,11 +271,15 @@ class GlideSessionController:
         if self._custom_snapshot_fn is not None:
             return self._custom_snapshot_fn(window)
 
+        only_web = (
+            self.policy.mode == SessionMode.TEACH
+            and is_browser_process(window.process_name)
+        )
         snap = extract_uia_snapshot(
             window,
             max_depth=self.config.max_uia_depth,
             max_elements=self.config.max_ui_elements,
-            only_webpage_content=(self.policy.mode == SessionMode.TEACH),
+            only_webpage_content=only_web,
         )
         if len(snap.elements) < 6 and is_ocr_available():
             try:
@@ -894,9 +899,16 @@ class GlideSessionController:
                 except Exception:
                     bbox = None
             elif eid and eid in el_map:
-                bbox = el_map[eid].bbox
-                if not target_name:
-                    target_name = el_map[eid].name
+                matched_el = el_map[eid]
+                bbox = matched_el.bbox
+                # Only populate live UIA target_name when the element actually carries a real UIA Name
+                # (synthesized 'Icon Button N' or OCR text boxes have no raw UIA Name in FindFirst)
+                if (
+                    not target_name
+                    and matched_el.source == "uia"
+                    and not matched_el.name.startswith("Icon Button ")
+                ):
+                    target_name = matched_el.name
             elif raw.get("x") is not None and raw.get("y") is not None:
                 cx, cy = int(raw["x"]), int(raw["y"])
                 bbox = BoundingBox(left=cx - 24, top=cy - 14, right=cx + 24, bottom=cy + 14)
@@ -917,6 +929,8 @@ class GlideSessionController:
                     bbox = fuzzy_match.bbox
                     if not eid:
                         eid = fuzzy_match.id
+                    if fuzzy_match.source != "uia" or fuzzy_match.name.startswith("Icon Button "):
+                        target_name = ""
 
             resolved_steps.append(
                 TeachStep(
@@ -1174,7 +1188,7 @@ class GlideSessionController:
                     set(top_pos_map) == set(initial_pos_map)
                     and all(abs(top_pos_map[k] - initial_pos_map[k]) <= 12 for k in top_pos_map)
                 )
-                if initial_pos_map and not at_true_top:
+                if initial_pos_map and not at_true_top and is_browser_process(target_win.process_name):
                     home_res, home_snap = self.executor.run_batch(
                         steps=[
                             ActionStep(

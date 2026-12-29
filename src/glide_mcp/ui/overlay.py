@@ -346,7 +346,8 @@ class TeachOverlayWindow(QWidget):
             if step0.target_name and step0.bbox is not None:
                 self._last_drift_check = now
                 self._drift_checking = True
-                orig_cx, orig_cy = step0.bbox.center
+                orig_bb = step0.bbox
+                orig_cx, orig_cy = orig_bb.center
                 hwnd_snap = self._target_hwnd
                 name_snap = step0.target_name
                 win_rect_snap = self._target_initial_rect
@@ -355,7 +356,11 @@ class TeachOverlayWindow(QWidget):
                 def _check_drift() -> None:
                     try:
                         live_bb = relocate_element_in_window(
-                            hwnd_snap, name_snap, None, hard_timeout_s=0.28
+                            hwnd_snap,
+                            name_snap,
+                            None,
+                            hard_timeout_s=0.28,
+                            hint_bbox=orig_bb,
                         )
                         if gen_snap != self._step_gen:
                             return
@@ -432,7 +437,15 @@ class TeachOverlayWindow(QWidget):
         screen edges AND never overlap the bottom-right Floating Bar."""
         w = float(self.width())
         h = float(self.height())
-        margin = 18.0
+        # Respect Windows Taskbar boundary (availableGeometry) so bottom cards never clip under taskbar!
+        app = QApplication.instance()
+        if app is not None and app.primaryScreen() is not None:
+            avail = app.primaryScreen().availableGeometry()
+            origin_y = self.geometry().top()
+            avail_h = float(avail.bottom() - origin_y)
+            if avail_h >= 240.0:
+                h = min(h, avail_h)
+        margin = 16.0
         gap = 10.0
 
         # Giant whole-page container fallback (>75% width and >65% height): point to top-center
@@ -445,41 +458,85 @@ class TeachOverlayWindow(QWidget):
 
         candidates: list[tuple[bool, QPointF, QPointF, QRectF, str]] = []
 
-        # 1. Right side -> curved arrow sweeps in from right pointing left
-        if local_rect.right() + gap + arrow_len + card_w + margin <= w:
-            tip = QPointF(local_rect.right() + gap, local_rect.center().y())
-            tail = QPointF(tip.x() + arrow_len, tip.y() - 10.0)
-            cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
-            cr = QRectF(tail.x(), cy, card_w, card_h)
-            candidates.append((True, tip, tail, cr, "right"))
+        def _make_right() -> tuple[bool, QPointF, QPointF, QRectF, str] | None:
+            if local_rect.right() + gap + arrow_len + card_w + margin <= w:
+                tip = QPointF(local_rect.right() + gap, local_rect.center().y())
+                tail = QPointF(tip.x() + arrow_len, tip.y() - 10.0)
+                cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
+                return (True, tip, tail, QRectF(tail.x(), cy, card_w, card_h), "right")
+            return None
 
-        # 2. Left side -> curved arrow sweeps in from left pointing right
-        if local_rect.left() - gap - arrow_len - card_w - margin >= 0:
-            tip = QPointF(local_rect.left() - gap, local_rect.center().y())
-            tail = QPointF(tip.x() - arrow_len, tip.y() - 10.0)
-            cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
-            cr = QRectF(tail.x() - card_w, cy, card_w, card_h)
-            candidates.append((True, tip, tail, cr, "left"))
+        def _make_left() -> tuple[bool, QPointF, QPointF, QRectF, str] | None:
+            if local_rect.left() - gap - arrow_len - card_w - margin >= 0:
+                tip = QPointF(local_rect.left() - gap, local_rect.center().y())
+                tail = QPointF(tip.x() - arrow_len, tip.y() - 10.0)
+                cy = max(margin, min(tail.y() - card_h / 2.0, h - card_h - margin))
+                return (True, tip, tail, QRectF(tail.x() - card_w, cy, card_w, card_h), "left")
+            return None
 
-        # 3. Below -> curved arrow sweeps up from below
-        if local_rect.bottom() + gap + arrow_len + card_h + margin <= h:
-            tip = QPointF(local_rect.center().x(), local_rect.bottom() + gap)
-            tail = QPointF(tip.x() + 14.0, tip.y() + arrow_len)
-            cx = max(margin, min(tail.x() - card_w / 2.0, w - card_w - margin))
-            cr = QRectF(cx, tail.y(), card_w, card_h)
-            candidates.append((True, tip, tail, cr, "bottom"))
+        def _make_bottom() -> tuple[bool, QPointF, QPointF, QRectF, str] | None:
+            if local_rect.bottom() + gap + arrow_len + card_h + margin <= h:
+                tip = QPointF(local_rect.center().x(), local_rect.bottom() + gap)
+                tail = QPointF(tip.x() + 14.0, tip.y() + arrow_len)
+                cx = max(margin, min(tail.x() - card_w / 2.0, w - card_w - margin))
+                return (True, tip, tail, QRectF(cx, tail.y(), card_w, card_h), "bottom")
+            return None
 
-        # 4. Above -> curved arrow sweeps down from above
-        fits_above = local_rect.top() - gap - arrow_len - card_h - margin >= 0
-        tip_a = QPointF(
-            local_rect.center().x(),
-            max(margin + arrow_len + card_h, local_rect.top() - gap),
-        )
-        tail_a = QPointF(tip_a.x() + 14.0, tip_a.y() - arrow_len)
-        cx_a = max(margin, min(tail_a.x() - card_w / 2.0, w - card_w - margin))
-        cy_a = max(margin, tail_a.y() - card_h)
-        cr_a = QRectF(cx_a, cy_a, card_w, card_h)
-        candidates.append((fits_above, tip_a, tail_a, cr_a, "top"))
+        def _make_top() -> tuple[bool, QPointF, QPointF, QRectF, str]:
+            fits_above = local_rect.top() - gap - arrow_len - card_h - margin >= 0
+            tip_a = QPointF(
+                local_rect.center().x(),
+                max(margin + arrow_len + card_h, local_rect.top() - gap),
+            )
+            tail_a = QPointF(tip_a.x() + 14.0, tip_a.y() - arrow_len)
+            cx_a = max(margin, min(tail_a.x() - card_w / 2.0, w - card_w - margin))
+            cy_a = max(margin, tail_a.y() - card_h)
+            return (fits_above, tip_a, tail_a, QRectF(cx_a, cy_a, card_w, card_h), "top")
+
+        # Smart Ribbon/Toolbar & Status-Bar awareness:
+        # - Top horizontal menu/ribbon buttons (Paint, Word, Excel, PowerPoint, Notepad, VLC):
+        #   prefer "bottom" (arrow points UP from empty canvas below) so the rest of the toolbar stays 100% uncovered!
+        # - Bottom status/playback bar buttons: prefer "top" (arrow points DOWN from above)!
+        is_top_toolbar_item = local_rect.bottom() <= 175.0 and local_rect.height() <= 78.0
+        is_bottom_bar_item = local_rect.top() >= (h - 145.0) and local_rect.height() <= 78.0
+
+        if is_top_toolbar_item:
+            order = (_make_bottom, _make_right, _make_left, _make_top)
+        elif is_bottom_bar_item:
+            order = (_make_top, _make_left, _make_right, _make_bottom)
+        else:
+            order = (_make_right, _make_left, _make_bottom, _make_top)
+
+        for builder in order:
+            cand = builder()
+            if cand is not None:
+                candidates.append(cand)
+
+        # 5. Extended-reach Floating-Bar avoidance candidates (for bottom-right status-bar controls
+        # like Excel/PowerPoint View & Zoom buttons sitting directly beneath the glideX Floating Bar!):
+        if avoid_rect is not None:
+            # 5a. Place callout card cleanly to the LEFT of the Floating Bar with a sweeping right arrow
+            left_of_bar_x = avoid_rect.left() - 12.0 - card_w
+            if left_of_bar_x >= margin and local_rect.left() - gap > avoid_rect.left() - 8.0:
+                tip_lb = QPointF(local_rect.left() - gap, local_rect.center().y())
+                cy_lb = max(margin, min(tip_lb.y() - card_h * 0.65, h - card_h - margin))
+                cr_lb = QRectF(left_of_bar_x, cy_lb, card_w, card_h)
+                tail_lb = QPointF(cr_lb.right(), min(cr_lb.bottom() - 16.0, max(cr_lb.top() + 18.0, tip_lb.y() - 12.0)))
+                if not cr_lb.intersects(avoid_rect):
+                    candidates.append((True, tip_lb, tail_lb, cr_lb, "left"))
+
+            # 5b. Place callout card cleanly ABOVE the Floating Bar with a sweeping downward arrow
+            above_bar_y = avoid_rect.top() - 14.0 - card_h
+            if above_bar_y >= margin and local_rect.top() - gap > avoid_rect.top():
+                tip_ab = QPointF(local_rect.center().x(), local_rect.top() - gap)
+                cx_ab = max(margin, min(tip_ab.x() - card_w * 0.5, w - card_w - margin))
+                cr_ab = QRectF(cx_ab, above_bar_y, card_w, card_h)
+                tail_ab = QPointF(
+                    min(cr_ab.right() - 24.0, max(cr_ab.left() + 24.0, tip_ab.x() + 14.0)),
+                    cr_ab.bottom(),
+                )
+                if not cr_ab.intersects(avoid_rect):
+                    candidates.append((True, tip_ab, tail_ab, cr_ab, "top"))
 
         # Prefer candidates that fit cleanly AND do not collide with the Floating Bar
         for fits, tip, tail, cr, side in candidates:

@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import re
 import sys
 from dataclasses import dataclass
 
@@ -20,7 +21,15 @@ from glide_mcp.perception.uia import (
     INTERACTIVE_ROLES,
     ROLE_SHORT_NAMES,
     _get_thread_uia_client,
+    _humanize_automation_id,
+    is_browser_process,
     strip_icon_glyphs,
+)
+
+# Trailing keyboard shortcut / Office tab suffix patterns: "Bold (Ctrl+B)", "Media Alt+M", "File Tab"
+_SHORTCUT_SUFFIX_RE = re.compile(
+    r"\s*(?:\((?:ctrl|alt|shift|win|cmd|f\d+)[^)]*\)|\balt\+[a-z0-9]\b|\bctrl\+[a-z0-9+]+|\btab$)\s*$",
+    re.IGNORECASE,
 )
 from glide_mcp.perception.windows import get_window_info
 from glide_mcp.security import SecurityPolicyEngine
@@ -53,6 +62,11 @@ class HitTestResult:
 def _norm_label(text: str | None) -> str:
     """Lowercase, icon-glyph-stripped, whitespace-collapsed label for resilient UIA matching."""
     return strip_icon_glyphs(text).lower()
+
+
+def _base_label(norm_text: str) -> str:
+    """Strip trailing shortcut hints like '(ctrl+b)', 'alt+m', or ' tab' for exact tool matching."""
+    return _SHORTCUT_SUFFIX_RE.sub("", norm_text).strip()
 
 
 def hit_test_point(x: int, y: int, policy: SecurityPolicyEngine | None = None) -> HitTestResult:
@@ -112,27 +126,31 @@ def _find_uia_element_resilient(
     expected_name: str,
     expected_role: str | None = None,
     allow_offscreen: bool = False,
+    hint_bbox: BoundingBox | None = None,
 ):
-    """Locate a UIA element inside `root` by exact Name first, then glyph-stripped/substring
-    fallback via `FindAllBuildCache` so FontAwesome icons (e.g. `\\uf105`) never break matching."""
-    # 1. Fast native C++ exact Name lookup
-    try:
-        name_cond = uia.CreatePropertyCondition(30005, expected_name)
-        found = root.FindFirst(4, name_cond)
-        if found is not None:
-            if _role_matches(int(found.CurrentControlType), expected_role):
-                if allow_offscreen:
-                    return found
-                r = found.CurrentBoundingRectangle
-                if r.right > r.left and r.bottom > r.top and not bool(found.CurrentIsOffscreen):
-                    return found
-    except Exception:
-        pass
+    """Locate a UIA element inside `root` by exact Name first (when unambiguous), then
+    glyph-stripped / shortcut-tolerant / proximity-disambiguated `FindAllBuildCache` fallback."""
+    # 1. Fast native C++ exact Name lookup ONLY when no disambiguating hint_bbox is needed
+    if hint_bbox is None:
+        try:
+            name_cond = uia.CreatePropertyCondition(30005, expected_name)
+            found = root.FindFirst(4, name_cond)
+            if found is not None:
+                if _role_matches(int(found.CurrentControlType), expected_role):
+                    if allow_offscreen:
+                        return found
+                    r = found.CurrentBoundingRectangle
+                    if r.right > r.left and r.bottom > r.top and not bool(found.CurrentIsOffscreen):
+                        return found
+        except Exception:
+            pass
 
-    # 2. Resilient glyph-stripped / case-insensitive / substring fallback via single batch COM call
+    # 2. Resilient glyph-stripped / shortcut-tolerant / HelpText+AutomationId / hint_bbox fallback
     norm_exp = _norm_label(expected_name)
     if not norm_exp:
         return None
+    base_exp = _base_label(norm_exp) or norm_exp
+    hint_cx, hint_cy = hint_bbox.center if hint_bbox is not None else (0, 0)
 
     cond = uia.CreateTrueCondition() if allow_offscreen else not_offscreen_cond
     arr = root.FindAllBuildCache(4, cond, cache_req)
@@ -141,44 +159,64 @@ def _find_uia_element_resilient(
 
     count = min(int(arr.Length), 1600)
     best_el = None
-    best_score: tuple[int, int, int, int] | None = None
+    best_score: tuple[int, int, int, int, int] | None = None
 
     for idx in range(count):
         try:
             el = arr.GetElement(idx)
-            raw_name = el.CachedName
+            ctype_id = int(el.CachedControlType)
+            if not _role_matches(ctype_id, expected_role):
+                continue
+
+            raw_name = el.CachedName or ""
+            if not raw_name.strip() and hasattr(el, "GetCachedPropertyValue"):
+                try:
+                    ht_v = el.GetCachedPropertyValue(30013)
+                    aid_v = el.GetCachedPropertyValue(30011)
+                    raw_name = _humanize_automation_id(
+                        aid_v if isinstance(aid_v, str) else None,
+                        ht_v if isinstance(ht_v, str) else None,
+                    )
+                except Exception:
+                    raw_name = ""
             if not raw_name:
                 continue
             norm_cand = _norm_label(raw_name)
             if not norm_cand:
                 continue
-
-            ctype_id = int(el.CachedControlType)
-            if not _role_matches(ctype_id, expected_role):
-                continue
+            base_cand = _base_label(norm_cand) or norm_cand
 
             if norm_cand == norm_exp:
                 match_tier = 0
-            elif len(norm_exp) >= 3 and norm_exp in norm_cand:
+            elif base_cand == base_exp:
+                # e.g. 'Bold' == 'Bold (Ctrl+B)', 'Media' == 'Media Alt+M', 'File' == 'File Tab'
                 match_tier = 1
-            elif len(norm_cand) >= 5 and norm_cand in norm_exp:
+            elif len(norm_exp) >= 3 and norm_exp in norm_cand:
                 match_tier = 2
+            elif len(norm_cand) >= 5 and norm_cand in norm_exp:
+                match_tier = 3
             else:
                 continue
 
             ctype_name = _UIA_CTYPE_TO_NAME.get(ctype_id, "")
             is_inter = 0 if ctype_name in INTERACTIVE_ROLES and ctype_name != "DocumentControl" else 1
             is_off = 1 if bool(el.CachedIsOffscreen) else 0
+            r = el.CachedBoundingRectangle
             if not allow_offscreen:
-                r = el.CachedBoundingRectangle
                 if is_off or r.right <= r.left or r.bottom <= r.top:
                     continue
-            len_diff = abs(len(norm_cand) - len(norm_exp))
-            score = (match_tier, is_inter, is_off, len_diff)
+            len_diff = abs(len(base_cand) - len(base_exp))
+            if hint_bbox is not None and r.right > r.left and r.bottom > r.top:
+                rcx = int(r.left + r.right) // 2
+                rcy = int(r.top + r.bottom) // 2
+                prox_dist = abs(rcx - hint_cx) + abs(rcy - hint_cy)
+            else:
+                prox_dist = 0
+            score = (match_tier, is_inter, is_off, len_diff, prox_dist)
             if best_score is None or score < best_score:
                 best_score = score
                 best_el = el
-                if score == (0, 0, 0, 0):
+                if hint_bbox is None and score == (0, 0, 0, 0, 0):
                     break
         except Exception:
             continue
@@ -191,6 +229,7 @@ def relocate_element_in_window(
     expected_name: str,
     expected_role: str | None = None,
     hard_timeout_s: float = 0.45,
+    hint_bbox: BoundingBox | None = None,
 ) -> BoundingBox | None:
     """Find an element by exact or glyph-stripped name anywhere inside `hwnd` (~15-45ms).
 
@@ -211,7 +250,14 @@ def relocate_element_in_window(
             if root is None:
                 return
             found = _find_uia_element_resilient(
-                uia, cr, cond, root, expected_name, expected_role=expected_role, allow_offscreen=False
+                uia,
+                cr,
+                cond,
+                root,
+                expected_name,
+                expected_role=expected_role,
+                allow_offscreen=False,
+                hint_bbox=hint_bbox,
             )
             if found is None:
                 return
@@ -237,18 +283,22 @@ def relocate_element_in_window(
     return None
 
 
-def _get_viewport_bounds(uia, root, hwnd: int) -> tuple[int, int, int, int]:
-    """Return `(left, top, right, bottom)` of the scrollable DocumentControl (if browser) or window."""
-    try:
-        # UIA_ControlTypePropertyId = 30003, DocumentControl = 50030
-        doc_cond = uia.CreatePropertyCondition(30003, 50030)
-        doc = root.FindFirst(4, doc_cond)
-        if doc is not None:
-            dr = doc.CurrentBoundingRectangle
-            if (dr.right - dr.left) >= 240 and (dr.bottom - dr.top) >= 160:
-                return int(dr.left), int(dr.top), int(dr.right), int(dr.bottom)
-    except Exception:
-        pass
+def _get_viewport_bounds(
+    uia, root, hwnd: int, is_browser: bool = True
+) -> tuple[int, int, int, int]:
+    """Return `(left, top, right, bottom)` of the scrollable DocumentControl (ONLY in browsers)
+    or the full application window (in desktop apps like Word, Notepad, Paint, Excel, VLC)."""
+    if is_browser:
+        try:
+            # UIA_ControlTypePropertyId = 30003, DocumentControl = 50030
+            doc_cond = uia.CreatePropertyCondition(30003, 50030)
+            doc = root.FindFirst(4, doc_cond)
+            if doc is not None:
+                dr = doc.CurrentBoundingRectangle
+                if (dr.right - dr.left) >= 240 and (dr.bottom - dr.top) >= 160:
+                    return int(dr.left), int(dr.top), int(dr.right), int(dr.bottom)
+        except Exception:
+            pass
     try:
         wr = root.CurrentBoundingRectangle
         if wr.right > wr.left and wr.bottom > wr.top:
@@ -360,6 +410,7 @@ def scroll_element_into_view_and_locate(
     expected_name: str,
     expected_role: str | None = None,
     hard_timeout_s: float = 2.8,
+    hint_bbox: BoundingBox | None = None,
 ) -> BoundingBox | None:
     """Find `expected_name` inside `hwnd` (even with FontAwesome icon glyphs), scroll it cleanly
     into the unobstructed middle of the viewport (clearing sticky headers/footers!), wait for
@@ -383,23 +434,59 @@ def scroll_element_into_view_and_locate(
             if root is None:
                 return
             found = _find_uia_element_resilient(
-                uia, cr, cond, root, expected_name, expected_role=expected_role, allow_offscreen=True
+                uia,
+                cr,
+                cond,
+                root,
+                expected_name,
+                expected_role=expected_role,
+                allow_offscreen=True,
+                hint_bbox=hint_bbox,
             )
             if found is None:
                 return
 
-            vp_left, vp_top, vp_right, vp_bottom = _get_viewport_bounds(uia, root, int(hwnd))
+            win_meta = get_window_info(int(hwnd))
+            # Default to browser=True only if window metadata is unavailable (e.g. unit test fake hwnd)
+            # or when the real process is a web browser (msedge/chrome/firefox/brave/opera).
+            is_browser = True if win_meta is None else is_browser_process(win_meta.process_name)
+
+            vp_left, vp_top, vp_right, vp_bottom = _get_viewport_bounds(
+                uia, root, int(hwnd), is_browser=is_browser
+            )
             vp_w = max(200, vp_right - vp_left)
             vp_h = max(200, vp_bottom - vp_top)
             vp_cx = (vp_left + vp_right) // 2
             vp_cy = (vp_top + vp_bottom) // 2
-            sticky_clear_top = vp_top + min(215, int(vp_h * 0.24))
-            sticky_clear_bot = vp_bottom - min(85, int(vp_h * 0.10))
-            ideal_mid_y = (sticky_clear_top + sticky_clear_bot) // 2
 
             rect = found.CurrentBoundingRectangle
             is_off = bool(found.CurrentIsOffscreen)
             has_rect = rect.right > rect.left and rect.bottom > rect.top
+
+            # Desktop apps (Word, Excel, PowerPoint, Paint, Rich Notepad, VS Code, VLC):
+            # Ribbon, Menu, Toolbar, and StatusBar controls live near the top/bottom edges of the
+            # window by design — never mistake them for CSS sticky web headers or scroll them away!
+            if not is_browser:
+                if (
+                    not is_off
+                    and has_rect
+                    and int(rect.bottom) > vp_top + 2
+                    and int(rect.top) < vp_bottom - 2
+                ):
+                    result_box.append(
+                        BoundingBox(
+                            left=int(rect.left),
+                            top=int(rect.top),
+                            right=int(rect.right),
+                            bottom=int(rect.bottom),
+                        )
+                    )
+                    return
+
+            sticky_clear_top = vp_top + (min(215, int(vp_h * 0.24)) if is_browser else 24)
+            sticky_clear_bot = vp_bottom - (min(85, int(vp_h * 0.10)) if is_browser else 24)
+            ideal_mid_y = (sticky_clear_top + sticky_clear_bot) // 2
+
             in_vp = (
                 not is_off
                 and has_rect

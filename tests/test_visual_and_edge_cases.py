@@ -512,3 +512,155 @@ def test_scan_page_for_teach_uses_ctrl_home_fallback_when_smooth_scroll_drifts()
         assert policy.check_action_allowed(ActionStep(action=ActionType.HOTKEY, keys=["alt", "f4"])).allowed is False
     finally:
         ctrl.end_session()
+
+
+def test_desktop_editors_with_document_control_keep_ribbons_and_toolbars_in_teach_mode() -> None:
+    """Regression for Word, Win11 Rich Notepad, and VS Code: DocumentControl in a non-browser
+    desktop app must NEVER trigger webpage-only pruning of Ribbon/Toolbar controls."""
+    from glide_mcp.perception.uia import is_browser_process
+
+    assert is_browser_process("msedge.exe") is True
+    assert is_browser_process("chrome.exe") is True
+    assert is_browser_process("Notepad.exe") is False
+    assert is_browser_process("WINWORD.EXE") is False
+    assert is_browser_process("Code.exe") is False
+
+    win_rect = BoundingBox(left=0, top=0, right=1920, bottom=1160)
+    nodes = [
+        RawUIANode("MenuItemControl", "File", None, BoundingBox(left=12, top=40, right=60, bottom=80)),
+        RawUIANode("TabItemControl", "References", None, BoundingBox(left=350, top=60, right=455, bottom=98)),
+        RawUIANode("SplitButtonControl", "Undo", None, BoundingBox(left=190, top=12, right=235, bottom=46)),
+        RawUIANode("ButtonControl", "Undo", None, BoundingBox(left=190, top=12, right=220, bottom=46)),
+        RawUIANode("ButtonControl", "\u202aBold (Ctrl+B)\u202c", None, BoundingBox(left=895, top=41, right=935, bottom=81)),
+        RawUIANode("ButtonControl", "", None, BoundingBox(left=4, top=1125, right=36, bottom=1157)),
+        RawUIANode("DocumentControl", "Text editor", None, BoundingBox(left=0, top=190, right=1920, bottom=1120)),
+    ]
+    kept, _ = prune_uia_nodes(nodes, win_rect, only_webpage_content=False, is_browser=False)
+    names = [e.name for e in kept]
+    assert "File" in names
+    assert "References" in names
+    # BiDi markers stripped cleanly
+    assert "Bold (Ctrl+B)" in names
+    # Duplicate SplitBtn + Button 'Undo' collapsed to 1 entry
+    assert names.count("Undo") == 1
+    # Unnamed Qt/creative icon button preserved as addressable Icon Button 1
+    assert "Icon Button 1" in names
+
+
+def test_shortcut_suffix_and_proximity_hint_bbox_disambiguate_duplicate_controls() -> None:
+    """Regression for Notepad 'Bold (Ctrl+B)', VLC 'Media Alt+M', Office 'File Tab', and
+    Excel's duplicate top Tab:'Page Layout' vs bottom Button:'Page Layout'."""
+    class _R:
+        def __init__(self, l: int, t: int, r: int, b: int) -> None:
+            self.left, self.top, self.right, self.bottom = l, t, r, b
+
+    class _El:
+        def __init__(self, name: str, ctype: int, rect: _R) -> None:
+            self.CachedName = name
+            self.CurrentName = name
+            self.CachedControlType = ctype
+            self.CurrentControlType = ctype
+            self.CachedIsOffscreen = False
+            self.CurrentIsOffscreen = False
+            self.CachedBoundingRectangle = rect
+            self.CurrentBoundingRectangle = rect
+
+    top_tab = _El("Page Layout", 50019, _R(205, 60, 320, 98))
+    bot_btn = _El("Page Layout", 50000, _R(1607, 1134, 1657, 1160))
+    bold_btn = _El("Bold (Ctrl+B)", 50000, _R(895, 41, 935, 81))
+    vlc_menu = _El("Media Alt+M", 50011, _R(0, 29, 58, 54))
+    office_file = _El("File Tab", 50000, _R(5, 60, 73, 98))
+
+    all_els = [bot_btn, top_tab, bold_btn, vlc_menu, office_file]
+
+    class _Arr:
+        Length = len(all_els)
+        def GetElement(self, i: int):
+            return all_els[i]
+
+    class _Root:
+        def FindFirst(self, _s: int, _c):
+            return None
+        def FindAllBuildCache(self, _s: int, _c, _cr):
+            return _Arr()
+
+    class _UIA:
+        def CreatePropertyCondition(self, p: int, v):
+            return (p, v)
+        def CreateTrueCondition(self):
+            return ("true",)
+
+    # 1. Shortcut/suffix resilient matching
+    assert _find_uia_element_resilient(_UIA(), None, ("no",), _Root(), "Bold") is bold_btn
+    assert _find_uia_element_resilient(_UIA(), None, ("no",), _Root(), "Media") is vlc_menu
+    assert _find_uia_element_resilient(_UIA(), None, ("no",), _Root(), "File") is office_file
+
+    # 2. hint_bbox disambiguates top Ribbon 'Page Layout' from bottom Status-Bar 'Page Layout'
+    got_top = _find_uia_element_resilient(
+        _UIA(), None, ("no",), _Root(), "Page Layout", hint_bbox=BoundingBox(left=200, top=55, right=325, bottom=100)
+    )
+    got_bot = _find_uia_element_resilient(
+        _UIA(), None, ("no",), _Root(), "Page Layout", hint_bbox=BoundingBox(left=1600, top=1130, right=1660, bottom=1160)
+    )
+    assert got_top is top_tab
+    assert got_bot is bot_btn
+
+
+def test_toolbar_arrow_points_from_below_and_bottom_right_status_bar_sweeps_clear_of_bar() -> None:
+    """Top Ribbon buttons get 'bottom' placement (arrow pointing UP from canvas so toolbar stays
+    uncovered); bottom-right status-bar buttons directly under Floating Bar sweep clear without overlap."""
+    app = _get_qapp()
+    overlay = TeachOverlayWindow()
+    try:
+        overlay.setGeometry(QRect(0, 0, 1536, 960))
+        bar_rect = QRectF(1040.0, 745.0, 485.0, 180.0)
+
+        # 1. Top Ribbon button (e.g. Paint 'Resize and skew' or Word 'References' at y=48..78)
+        _tip, _tail, cr_top, side_top = overlay._choose_anchor_and_direction(
+            QRectF(280.0, 48.0, 84.0, 30.0), 340.0, 115.0, 52.0, avoid_rect=bar_rect
+        )
+        assert side_top == "bottom", f"Expected top toolbar arrow to point UP from below, got {side_top}"
+        assert cr_top.top() > 80.0
+
+        # 2. Bottom-right Excel 'Page Layout' button directly underneath Floating Bar!
+        _tip2, _tail2, cr_bot_right, _side2 = overlay._choose_anchor_and_direction(
+            QRectF(1285.0, 907.0, 40.0, 20.0), 360.0, 118.0, 52.0, avoid_rect=bar_rect
+        )
+        assert not cr_bot_right.intersects(bar_rect), (
+            f"Bottom-right callout {cr_bot_right} overlapped Floating Bar {bar_rect}!"
+        )
+
+
+    finally:
+        overlay.close()
+
+
+def test_same_process_flyout_popup_not_blocked_as_occlusion_and_office_splash_skipped() -> None:
+    """Paint/Word/VLC dropdown flyout windows share process_name with a new root_hwnd and must be allowed."""
+    from glide_mcp.executor.batch import BatchExecutor
+
+    main_win = WindowInfo(
+        hwnd=1001,
+        title="Untitled - Paint",
+        process_name="mspaint.exe",
+        rect=BoundingBox(left=0, top=0, right=1920, bottom=1160),
+    )
+    el = UIElement(
+        id="e5",
+        role="MenuItem",
+        name="Watercolor Brush",
+        bbox=BoundingBox(left=420, top=210, right=510, bottom=250),
+    )
+    ex = BatchExecutor(
+        policy=SecurityPolicyEngine(),
+        hittest_fn=lambda _x, _y: hittest.HitTestResult(
+            root_hwnd=2002,  # Separate popup flyout HWND!
+            window_title="",
+            process_name="mspaint.exe",  # Same process!
+            element_role="MenuItem",
+            element_name="Watercolor Brush",
+        ),
+    )
+    xy, note = ex._verify_and_relocate_click(el, (465, 230), main_win)
+    assert xy == (465, 230), f"Same-process flyout falsely blocked as occlusion: {note}"
+

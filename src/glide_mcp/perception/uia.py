@@ -18,15 +18,61 @@ from glide_mcp.models import BoundingBox, UIElement, UISnapshot, WindowInfo
 from glide_mcp.perception.web_reader import normalize_browser_url
 from glide_mcp.security import redact_secrets
 
-# Strip FontAwesome / Material / NerdFont Private Use Area icon glyphs & zero-width markers
-_ICON_GLYPH_RE = re.compile(r"[\ue000-\uf8ff\U000f0000-\U0010ffff\u200b-\u200f\ufeff]")
+# Strip FontAwesome / Material / NerdFont Private Use Area icon glyphs, zero-width & BiDi markers
+_ICON_GLYPH_RE = re.compile(
+    r"[\ue000-\uf8ff\U000f0000-\U0010ffff\u200b-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
+_CAMEL_SPLIT_RE = re.compile(r"(?<=[a-z])(?=[A-Z])|[_-]+")
+_BORING_AID_RE = re.compile(
+    r"^(?:qt_|m_|btn\d*$|button\d*$|control\d*$|item\d*$|PART_|[0-9a-fA-F-]{6,}$)",
+    re.IGNORECASE,
+)
+
+BROWSER_PROCESSES: frozenset[str] = frozenset(
+    {
+        "msedge.exe",
+        "chrome.exe",
+        "firefox.exe",
+        "brave.exe",
+        "opera.exe",
+        "vivaldi.exe",
+        "arc.exe",
+        "waterfox.exe",
+        "thorium.exe",
+        "floorp.exe",
+        "iexplore.exe",
+    }
+)
+
+
+def is_browser_process(process_name: str | None) -> bool:
+    """Return True ONLY for web browsers (never Word, Notepad, VS Code, or OneNote)."""
+    if not process_name:
+        return False
+    return process_name.strip().lower() in BROWSER_PROCESSES
 
 
 def strip_icon_glyphs(text: str | None) -> str:
-    """Remove invisible/icon-font Private Use Area glyphs (e.g. \\uf105, \\uf05a) and normalize spaces."""
+    """Remove invisible/icon-font Private Use Area glyphs, BiDi isolates, and normalize spaces."""
     if not text:
         return ""
     return " ".join(_ICON_GLYPH_RE.sub(" ", text).split())
+
+
+def _humanize_automation_id(aid: str | None, help_text: str | None) -> str:
+    """Synthesize a clean human fallback label when an icon button has an empty UIA Name."""
+    if help_text:
+        first_line = strip_icon_glyphs(help_text.splitlines()[0])
+        if 2 <= len(first_line) <= 64:
+            return first_line
+    if aid:
+        raw = aid.strip()
+        if 2 <= len(raw) <= 48 and not _BORING_AID_RE.search(raw) and any(c.isalpha() for c in raw):
+            cleaned = re.sub(r"(?:Button|Control|Switch|Toggle|Item)$", "", raw)
+            words = " ".join(_CAMEL_SPLIT_RE.sub(" ", cleaned or raw).split())
+            if len(words) >= 2:
+                return words
+    return ""
 
 # Windows UIA ControlType IDs (from UIAutomationClient.h)
 _UIA_CTYPE_TO_NAME: dict[int, str] = {
@@ -140,25 +186,41 @@ def prune_uia_nodes(
     window_rect: BoundingBox,
     max_elements: int = 80,
     only_webpage_content: bool = False,
+    is_browser: bool | None = None,
 ) -> tuple[list[UIElement], int]:
     """Filter, clip, deduplicate, and compact raw UIA nodes into short-ID UIElements.
 
     In browsers (Chrome, Edge, Opera), prioritizes interactive controls inside the
-    webpage `DocumentControl` viewport ahead of noisy browser tab-strip / toolbar chrome
-    so 15-30 open tabs never crowd out webpage forms and buttons.
+    webpage `DocumentControl` viewport ahead of noisy browser tab-strip / toolbar chrome.
+    In desktop editors (Word, Rich Notepad, VS Code, OneNote), `DocumentControl` is the
+    editing canvas — their Ribbon/Toolbar controls outside `DocumentControl` are NEVER stripped!
     """
-    # Detect primary webpage Document viewport (if this is a browser window)
+    # Detect primary webpage Document viewport ONLY when the window is a web browser
+    # (or legacy unit test calls prune_uia_nodes directly with only_webpage_content=True and is_browser=None)
+    treat_doc_as_webpage = True if is_browser is True else (False if is_browser is False else True)
     doc_rect: BoundingBox | None = None
     best_doc_area = 0
-    for node in raw_nodes:
-        if node.control_type == "DocumentControl" and not node.is_offscreen:
-            area = node.bbox.width * node.bbox.height
-            if area > best_doc_area and area >= 40_000:
-                best_doc_area = area
-                doc_rect = node.bbox
+    if treat_doc_as_webpage:
+        for node in raw_nodes:
+            if node.control_type == "DocumentControl" and not node.is_offscreen:
+                area = node.bbox.width * node.bbox.height
+                if area > best_doc_area and area >= 40_000:
+                    best_doc_area = area
+                    doc_rect = node.bbox
 
     candidates: list[tuple[int, int, RawUIANode, str, str, str | None]] = []
     seen_keys: set[tuple[str, str, int, int]] = set()
+    seen_btn_labels: set[tuple[str, int, int]] = set()
+    named_btn_count = sum(
+        1
+        for n in raw_nodes
+        if not n.is_offscreen
+        and n.control_type in ("ButtonControl", "SplitButtonControl")
+        and bool(strip_icon_glyphs(n.name))
+    )
+    rescue_unnamed_icons = (is_browser is False) and (named_btn_count < 5)
+    unnamed_icon_buttons = 0
+    max_unnamed_icon_buttons = 6
     pruned = 0
     promoted_selected = 0
     max_promoted_selected = 3
@@ -196,8 +258,20 @@ def prune_uia_nodes(
             "DocumentControl",
             "SliderControl",
         ):
-            pruned += 1
-            continue
+            # Rescue unnamed icon-only toolbar buttons in Qt5/legacy creative apps (e.g. VLC playback bar)
+            # when the app exposes almost no named ButtonControls (<5 named buttons).
+            if (
+                rescue_unnamed_icons
+                and node.control_type in ("ButtonControl", "CheckBoxControl")
+                and 12 <= node.bbox.width <= 80
+                and 12 <= node.bbox.height <= 80
+                and unnamed_icon_buttons < max_unnamed_icon_buttons
+            ):
+                unnamed_icon_buttons += 1
+                clean_name = f"Icon Button {unnamed_icon_buttons}"
+            else:
+                pruned += 1
+                continue
 
         short_role = ROLE_SHORT_NAMES.get(node.control_type, node.control_type.replace("Control", ""))
 
@@ -206,6 +280,14 @@ def prune_uia_nodes(
             pruned += 1
             continue
 
+        # Collapse duplicate Office Ribbon SplitButton + child Button pairs with identical label & region
+        if short_role in ("Button", "SplitBtn") and clean_name:
+            btn_region_key = (clean_name.lower(), cx // 24, cy // 24)
+            if btn_region_key in seen_btn_labels:
+                pruned += 1
+                continue
+            seen_btn_labels.add(btn_region_key)
+
         dedup_key = (short_role, clean_name.lower(), cx // 6, cy // 6)
         if dedup_key in seen_keys:
             pruned += 1
@@ -213,14 +295,9 @@ def prune_uia_nodes(
         seen_keys.add(dedup_key)
 
         # Priority tiers when a browser Document viewport exists:
-        # 0 = interactive controls inside the webpage (forms, buttons, links, inputs)
-        # 1 = informative text inside the webpage or browser address bar (Input above doc)
-        # 2 = browser tab strip & toolbar buttons (kept only if budget remains)
-        # In Teach Mode on a browser, strictly exclude browser chrome/extensions/tab-strip
-        # outside the webpage Document viewport so the agent ONLY teaches the website itself!
         if doc_rect is not None:
             in_doc = doc_rect.contains_point(cx, cy) and node.control_type != "DocumentControl"
-            if only_webpage_content and not in_doc:
+            if only_webpage_content and treat_doc_as_webpage and not in_doc:
                 pruned += 1
                 continue
             if in_doc and is_interactive:
@@ -288,9 +365,10 @@ def _get_thread_uia_client():
         )
 
     # Batch-cache ControlType(30003), Name(30005), BoundingRectangle(30001),
-    # IsEnabled(30010), IsOffscreen(30022), Value.Value(30045), SelectionItem.IsSelected(30079)
+    # IsEnabled(30010), AutomationId(30011), HelpText(30013), IsOffscreen(30022),
+    # Value.Value(30045), SelectionItem.IsSelected(30079)
     cr = uia.CreateCacheRequest()
-    for pid in (30003, 30005, 30001, 30010, 30022, 30045, 30079):
+    for pid in (30003, 30005, 30001, 30010, 30011, 30013, 30022, 30045, 30079):
         cr.AddProperty(pid)
 
     # Filter out offscreen elements inside Windows C++ before returning to Python
@@ -352,13 +430,13 @@ def _extract_uia_raw_sync(
         scope = 2 if low_title in _FILE_DIALOG_TITLES else 4  # 2=Children, 4=Descendants
         arr = root.FindAllBuildCache(scope, cond, cr)
         total = arr.Length if arr else 0
-        deadline = t0 + (max_ms / 1000.0)
-        cap = min(total, max_elements * 6)
+        # Give a dedicated 120ms local-memory unpack budget AFTER FindAllBuildCache returns so
+        # Office Ribbons (Excel/Word/PowerPoint) never truncate 75% of already-cached buttons!
+        post_cache_deadline = time.perf_counter() + max(0.12, max_ms / 1000.0)
+        cap = min(total, max_elements * 10)
 
         for i in range(cap):
-            # Even if FindAllBuildCache itself took >max_ms (e.g. heavy Excel/Word),
-            # still inspect at least `max_elements` items instead of returning 0!
-            if i >= max_elements and i % 32 == 0 and time.perf_counter() > deadline:
+            if i >= max_elements * 3 and i % 64 == 0 and time.perf_counter() > post_cache_deadline:
                 break
             try:
                 item = arr.GetElement(i)
@@ -369,6 +447,18 @@ def _extract_uia_raw_sync(
                 rect = item.CachedBoundingRectangle
                 if rect.right <= rect.left or rect.bottom <= rect.top:
                     continue
+
+                raw_name = item.CachedName or ""
+                if not raw_name.strip() and ctype_id in (50000, 50002, 50011, 50019, 50031):
+                    try:
+                        ht_val = item.GetCachedPropertyValue(30013)
+                        aid_val = item.GetCachedPropertyValue(30011)
+                        raw_name = _humanize_automation_id(
+                            aid_val if isinstance(aid_val, str) else None,
+                            ht_val if isinstance(ht_val, str) else None,
+                        )
+                    except Exception:
+                        raw_name = ""
 
                 val: str | None = None
                 # Skip DocumentControl (50030) Value so Word/Chrome never copy megabytes of text!
@@ -394,7 +484,7 @@ def _extract_uia_raw_sync(
                 raw_nodes.append(
                     RawUIANode(
                         control_type=ctype_name,
-                        name=item.CachedName or "",
+                        name=raw_name,
                         value=val,
                         bbox=BoundingBox(
                             left=int(rect.left),
@@ -419,13 +509,14 @@ def extract_uia_snapshot(
     max_depth: int = 8,
     max_elements: int = 60,
     max_ms: float = 180.0,
-    hard_timeout_s: float = 0.45,
+    hard_timeout_s: float = 0.70,
     only_webpage_content: bool = False,
 ) -> UISnapshot:
-    """Capture a pruned UIA snapshot with a hard wall-clock timeout (~450ms max).
+    """Capture a pruned UIA snapshot with a hard wall-clock timeout (~700ms max).
 
-    Prevents hung Windows COM calls (e.g. Excel's virtual grid or Save As OneDrive trees)
-    from ever stalling a batch for 60-135+ seconds.
+    Allows Electron apps (VS Code, Obsidian, Figma) ~500-600ms for their one-time lazy
+    accessibility wakeup without falsely blacklisting them, while still preventing hung
+    COM trees (e.g. 66s Excel virtual grid or 135s Save As OneDrive trees) from ever stalling.
     """
     t0 = time.perf_counter()
     raw_nodes: list[RawUIANode] = []
@@ -452,12 +543,14 @@ def extract_uia_snapshot(
                 # Hard timeout hit — remember this slow window for 30s so we never re-hang!
                 _mark_slow_uia(window.hwnd, window.title)
 
-    page_url = extract_page_url_from_nodes(raw_nodes)
+    is_browser = is_browser_process(window.process_name)
+    page_url = extract_page_url_from_nodes(raw_nodes) if is_browser else None
     kept, pruned = prune_uia_nodes(
         raw_nodes,
         window.rect,
         max_elements=max_elements,
-        only_webpage_content=only_webpage_content,
+        only_webpage_content=(only_webpage_content and is_browser),
+        is_browser=is_browser,
     )
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
