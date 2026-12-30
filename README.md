@@ -1,6 +1,14 @@
 # glideX
 
-**Zero-API, CPU-first (and GPU-accelerated) Windows computer-use, Office productivity & interactive Teaching Mode MCP server** — with a sleek, movable circular pop-up orb at the bottom of your screen that works with **any** MCP-compatible AI agent (Antigravity, Claude Desktop / Claude Code, Cursor, Windsurf, etc.).
+**Zero-API, CPU-first (and GPU-accelerated) Windows computer-use, Office productivity & interactive Teaching Mode MCP server** — inspired by OpenAI Skydive, with a sleek, draggable circular floating orb that works with **any** MCP-compatible AI agent (Antigravity, Claude Desktop / Claude Code, Cursor, Windsurf, VS Code Copilot, Gemini CLI, or local Ollama).
+
+## Live Screenshots (100% Real Unedited Windows 11 Captures)
+
+| **ACT Mode — Live MS Excel Table, Formulas & Chart (0 Screenshots)** | **TEACH Mode — Live Website Pointer Overlay (Wikipedia in Edge)** |
+| :---: | :---: |
+| ![ACT Mode Live Excel](docs/assets/act_excel_live.png) | ![TEACH Mode Wikipedia](docs/assets/teach_wikipedia_edge.png) |
+| **TEACH Mode — Windows 11 Paint Ribbon** | **TEACH Mode — Visual Studio Code Activity Bar** |
+| ![TEACH Mode Paint](docs/assets/teach_paint.png) | ![TEACH Mode VS Code](docs/assets/teach_vscode.png) |
 
 ## Key Features
 
@@ -11,10 +19,10 @@
   - **Instant Pause & Redirect (`Ctrl+Alt+Esc`):** Halts mid-step (even mid-sentence during chunked typing), immediately unlocks mouse & keyboard, and pops open the orb so you can type a correction and steer the agent without reconnecting.
   - **Banking / Payments & WhatsApp protection:** Always pauses and asks for explicit 1-click human confirmation on the orb before touching restricted apps or destructive actions (immune to prompt injection).
 - **3-Tier Hybrid Perception Pipeline (Zero External APIs):**
-  - **Tier 1 — Native Windows UIA `CacheRequest` (`450 ms` hard timeout):** Captures 60+ live controls in **~15–100 ms** via 1 C++ COM call, with a hard `450 ms` wall-clock cap + slow-window cache + shallow `Save As`/`Open` dialog scanning so COM can never hang on giant Excel grids or OneDrive trees. Includes `<5 ms` pre-click hit-testing (`WindowFromPoint` + `ElementFromPoint`) to block sudden toast misclicks and auto-relocate shifted buttons.
-  - **Tier 2 — Native Windows WinRT CPU OCR (0 MB extra downloads):** Automatically activates via Windows 11's built-in C++ `OcrEngine` (`winrt-Windows.Media.Ocr`) whenever UIA returns `<3` elements (Excel grids, Word canvases, PDFs, custom apps), returning exact `(x, y)` text coordinates with **0 cloud vision tokens**.
+  - **Tier 1 — Native Windows UIA `CacheRequest` (`700 ms` hard timeout):** Captures 60–80 live controls in **~60–220 ms** via 1 C++ COM call, with a `700 ms` wall-clock cap (accommodating Electron cold accessibility wakeup on VS Code/Obsidian) + slow-window cache + shallow `Save As`/`Open` dialog scanning so COM can never hang on giant Excel grids or OneDrive trees. Includes `<5 ms` pre-click hit-testing (`WindowFromPoint` + `ElementFromPoint`) to block sudden toast misclicks and auto-relocate shifted buttons.
+  - **Tier 2 — Native Windows WinRT CPU OCR (0 MB extra downloads):** Automatically activates via Windows 11's built-in C++ `OcrEngine` (`winrt-Windows.Media.Ocr`) whenever UIA returns `<6` elements (Excel grids, custom canvases, PDFs, legacy apps), returning exact `(x, y)` text coordinates with **0 cloud vision tokens**.
   - **Tier 3 — On-Demand Vision (CPU JPEG / Auto GPU VLM):**
-    - **CPU-only PCs:** Compact on-demand `capture_screen()` JPEG (`~425` tokens, only when visual layout/charts/icons are needed) + idle-only throttled `qwen2.5:0.5b` (`num_thread: 2`) rolling summaries.
+    - **CPU-only PCs:** Compact on-demand `capture_screen()` JPEG (`1024×640`, `~73 KB`, `765` OpenAI / `874` Anthropic tokens — only when visual layout/charts/icons are needed) + idle-only throttled `qwen2.5:0.5b` (`num_thread: 2`) rolling summaries.
     - **GPU PCs (`>= 4–6 GB VRAM`):** Auto-detects NVIDIA GPU and enables fast local Ollama vision models (**`qwen2.5vl:3b`**, **`moondream`**, or **`gemma3:4b`**) via `analyze_screen_local()` and `locate_visual_element()` (~180–450 ms locally, **0 cloud vision tokens**).
 - **High-Speed Visible Typing (`type_text`):** Supports up to **50 actions per batch**, `\t` (Tab), `\n` (Enter), inline key tokens (`{tab}`, `{enter}`, `{f2}`, `{ctrl+b}`, `{alt+f1}`), and smooth interruptible chunked typing so full Excel tables and Word documents type visibly live with ~85% fewer LLM output tokens.
 - **Interactive Software & Website Teach Mode:** Visibly scans full pages/apps (`scan_page_for_teach()`), filters out noisy browser chrome while preserving full Desktop Ribbons/Toolbars (Word, Excel, PowerPoint, Paint, Rich Notepad, VS Code, VLC), and guides you with a **60 FPS click-through curved tech-purple Bezier pointer & halo overlay** + scrollable **`‹ Prev` / `Next ›`** step navigator (auto-scrolls below-the-fold controls into view, clears sticky headers, and auto-dismisses the instant you scroll or click).
