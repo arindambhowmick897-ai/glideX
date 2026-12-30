@@ -100,9 +100,29 @@ claude mcp add glideX -- uv --directory "C:/path/to/glideX" run glidex
 - *"Use glideX to build a Q4 budget Excel sheet with formulas and a bar chart"*
 - *"Use glideX to organize my Downloads folder (dry run first)"*
 
+### 4. Optional: Smooth Hands-Free Execution (Turbo / Auto Mode)
+If you want uninterrupted floating-orb sessions without clicking **"Allow"** on every MCP tool call, enable **Turbo / Auto-Approve** (or allowlist `glideX` tools) in your host AI agent (*Turbo* in Antigravity, *Always Allow* in Claude Desktop / Claude Code, *Auto-Run* in Cursor / Windsurf) — **only if needed**. If you prefer reviewing every batch manually in chat, keep standard confirmation mode on.
+
+Even when your host agent is in Turbo/Auto mode, `glideX` independently enforces its own local OS guardrails:
+- **Banking, Payments & WhatsApp** always require a physical human click on **Allow Once** on the floating orb.
+- **Destructive actions** (`Shift+Del`, `Pay Now`, `Delete Account`, etc.) remain blocked until human-confirmed.
+- **Teach Mode** stays read/explore-only (blocks arbitrary typing & app hotkeys).
+- **`Ctrl+Alt+Esc`** immediately halts execution mid-keystroke and returns mouse/keyboard control.
+
 ## Tests & Benchmarks
 ```powershell
 uv sync --extra dev
 uv run pytest -q
 uv run python benchmarks/run_live_benchmarks.py
 ```
+
+## Project Status & Contributing
+
+`glideX` is an **actively evolving open-source project (`v0.1.x`)**—not a finished, bug-free product. Windows desktop automation spans many UI frameworks (Win32, WinUI 3, Office Ribbons, Electron, Qt, custom canvases) and DPI setups, so edge cases and occasional glitches can happen.
+
+**Contributions, bug reports, and ideas are very welcome!** Whether you want to:
+- Report an app or website where UIA perception, Teach Mode arrows, or typing behaves unexpectedly
+- Improve support for specific creative/editing software, multi-monitor DPI setups, or local VLMs
+- Help bring `glideX`'s local-first accessibility architecture to macOS or Linux
+
+Feel free to open an [Issue](https://github.com/arindambhowmick897-ai/glideX/issues) or submit a Pull Request!
