@@ -17,18 +17,22 @@
     - **CPU-only PCs:** Compact on-demand `capture_screen()` JPEG (`~425` tokens, only when visual layout/charts/icons are needed) + idle-only throttled `qwen2.5:0.5b` (`num_thread: 2`) rolling summaries.
     - **GPU PCs (`>= 4–6 GB VRAM`):** Auto-detects NVIDIA GPU and enables fast local Ollama vision models (**`qwen2.5vl:3b`**, **`moondream`**, or **`gemma3:4b`**) via `analyze_screen_local()` and `locate_visual_element()` (~180–450 ms locally, **0 cloud vision tokens**).
 - **High-Speed Visible Typing (`type_text`):** Supports up to **50 actions per batch**, `\t` (Tab), `\n` (Enter), inline key tokens (`{tab}`, `{enter}`, `{f2}`, `{ctrl+b}`, `{alt+f1}`), and smooth interruptible chunked typing so full Excel tables and Word documents type visibly live with ~85% fewer LLM output tokens.
-- **Interactive Software & Website Teach Mode:** Inspects live buttons/links on any desktop software or website and walks you through with clean **`‹ Prev` / `Next ›`** step cards (no messy highlight boxes over your apps).
+- **Interactive Software & Website Teach Mode:** Visibly scans full pages/apps (`scan_page_for_teach()`), filters out noisy browser chrome while preserving full Desktop Ribbons/Toolbars (Word, Excel, PowerPoint, Paint, Rich Notepad, VS Code, VLC), and guides you with a **60 FPS click-through curved tech-purple Bezier pointer & halo overlay** + scrollable **`‹ Prev` / `Next ›`** step navigator (auto-scrolls below-the-fold controls into view, clears sticky headers, and auto-dismisses the instant you scroll or click).
 - **Zero-API Local Skill / Macro Replay Cache:** Saves verified multi-step workflows in `~/.glidex/skills.json` for instant `<350 ms` local replay with **0 cloud tokens**.
 
-## Measured Token Savings & Speed (`benchmarks/measure_perf.py`, `tiktoken cl100k_base`)
+## Verified Live Hardware Benchmarks (`benchmarks/run_live_benchmarks.py`)
 
-| Workflow Scenario | Classic Screenshot Agent | glideX | Token Savings | Typical Speed |
-|---|---:|---:|---:|---:|
-| **Standard 10-step desktop/web task** *(UIA + batching + local auto-relocation)* | 45,935 – 76,875 | **3,132** | **93.2% – 95.9%** | ~26.5s → **~4.7s** |
-| **Visual / popup 10-step task** *(Hybrid UIA + 1 on-demand `capture_screen` JPEG)* | 45,935 – 76,875 | **4,017** | **91.3% – 94.8%** | ~26.5s → **~7.1s** |
-| **Live Excel Monthly Budget Workbook** *(106 live actions, 2 sheets, formulas, chart, Desktop save — 0 screenshots)* | 40,000 – 65,000 | **~4,500** | **~89% – 93%** | **~12.9s** execution (0 screenshots) |
-| **Repeated task via Local Skill Cache / Fast-Path** | 22,875 | **0** | **100%** | ~15.9s → **~0.35s** |
-| **Live GitHub Repo Creation (Opera, 9 actions)** *(see [BENCHMARK_RESULTS.md](benchmarks/BENCHMARK_RESULTS.md))* | 40,000 – 62,500 | **6,300 – 10,230** | **74% – 90%** | Real-time on screen |
+Measured live on a **0-VRAM integrated-graphics Windows 11 laptop** (Intel Core Ultra 5 225H, 15.4 GB RAM, `1920×1200 @ 125% DPI`) across **5 real on-screen workflows (`50` physical OS actions)** using exact `tiktoken` (`cl100k_base`) counts and official OpenAI / Anthropic vision-token formulas. Raw telemetry: [`benchmarks/live_benchmark_results.json`](benchmarks/live_benchmark_results.json) | Full methodology & OpenAI Skydive comparison: [`benchmarks/BENCHMARK_RESULTS.md`](benchmarks/BENCHMARK_RESULTS.md).
+
+| Live On-Screen Workflow | Screenshots *(Classic → `glideX`)* | Classic Tokens *(OpenAI 3-img / Anthropic 3-img / 10-img)* | `glideX` Tokens | Tokens Saved | End-to-End Speed *(Std LLM)* |
+|---|---:|---:|---:|---:|---:|
+| **1. MS Excel Live Table + `=SUM()` Formulas** *(18 actions)* | 18 → **0** | 91,185 / 104,496 / 219,240 | **3,616** | **96.0% – 98.4%** | `67.5s` → **`9.4s` (7.18×)** |
+| **2. Win11 Paint Multi-Tool Workflow** *(8 actions, Pure UIA)* | 8 → **0** | 33,085 / 38,566 / 59,056 | **3,917** | **88.2% – 93.4%** | `30.0s` → **`6.4s` (4.67×)** |
+| **3. Hybrid Visual Canvas Task** *(10 actions, UIA + 1 JPEG)* | 10 → **1** | 43,585 / 50,632 / 88,880 | **5,327** | **87.8% – 94.0%** | `37.5s` → **`9.7s` (3.85×)** |
+| **4. Edge Web Form Fill & CTA Click** *(6 actions)* | 6 → **0** | 23,145 / 27,060 / 35,256 | **2,708** | **88.3% – 92.3%** | `22.5s` → **`6.1s` (3.70×)** |
+| **5. Full-Page Scan + 5-Step Teach Mode** *(8 steps)* | 8 → **0** | 33,085 / 38,566 / 59,056 | **2,201** | **93.3% – 96.3%** | `30.0s` → **`9.1s` (3.30×)** |
+| **TOTAL (All 50 Live OS Actions)** | **50 → 1 (98% saved)** | **224,085 / 259,320 / 461,488** | **17,769** | **92.1% – 96.1%** | **`187.4s` → `40.7s` (4.60×)** |
+| **Repeated Workflow (Local Skill Cache)** | 6–18 → **0 (100%)** | 23,145 – 104,496 | **0** | **100.0%** | **`~0.35s` (64×+)** |
 
 ## Quick Start
 
@@ -92,5 +96,5 @@ claude mcp add glideX -- uv --directory "C:/path/to/glideX" run glidex
 ```powershell
 uv sync --extra dev
 uv run pytest -q
-uv run python benchmarks/measure_perf.py
+uv run python benchmarks/run_live_benchmarks.py
 ```

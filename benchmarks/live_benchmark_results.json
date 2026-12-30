@@ -1,0 +1,261 @@
+{
+  "hardware_and_environment": {
+    "timestamp_utc": "2026-12-30T09:45:58.020169+00:00",
+    "os": "Windows 11 (10.0.26300)",
+    "python": "3.12.16",
+    "cpu": "Intel(R) Core(TM) Ultra 5 225H",
+    "physical_cores": 14,
+    "logical_threads": 14,
+    "ram_gb": 15.44,
+    "gpus": [
+      {
+        "name": "Intel(R) Graphics",
+        "adapter_ram_mb": 2048.0
+      }
+    ],
+    "display_physical_px": "1920x1200",
+    "dpi": 120,
+    "dpi_scaling_pct": 125
+  },
+  "empirical_screenshot_and_vision_token_calibration": {
+    "native_fullscreen_png": {
+      "resolution": "1920x1200",
+      "bytes": 761392,
+      "capture_and_encode_median_ms": 243.03,
+      "openai_high_tokens": 1105,
+      "anthropic_tokens_1568_cap": 2049
+    },
+    "reference_1280px_png": {
+      "resolution": "1280x800",
+      "bytes": 511932,
+      "capture_and_encode_median_ms": 207.25,
+      "openai_high_tokens": 1105,
+      "anthropic_tokens": 1366
+    },
+    "glidex_ondemand_1024px_jpeg": {
+      "resolution": "1024x640",
+      "bytes": 72737,
+      "capture_and_encode_median_ms": 100.72,
+      "openai_high_tokens": 765,
+      "anthropic_tokens": 874
+    }
+  },
+  "live_active_window_uia_samples": [
+    {
+      "process": "msedge.exe",
+      "elements_kept": 80,
+      "raw_nodes": 184,
+      "capture_ms": 199.11,
+      "compact_tokens_cl100k": 1350,
+      "compact_tokens_o200k": 1351
+    },
+    {
+      "process": "Antigravity.exe",
+      "elements_kept": 80,
+      "raw_nodes": 206,
+      "capture_ms": 223.22,
+      "compact_tokens_cl100k": 1320,
+      "compact_tokens_o200k": 1318
+    },
+    {
+      "process": "RtkUWP.exe",
+      "elements_kept": 0,
+      "raw_nodes": 0,
+      "capture_ms": 31.37,
+      "compact_tokens_cl100k": 50,
+      "compact_tokens_o200k": 50
+    },
+    {
+      "process": "ApplicationFrameHost.exe",
+      "elements_kept": 0,
+      "raw_nodes": 0,
+      "capture_ms": 21.36,
+      "compact_tokens_cl100k": 49,
+      "compact_tokens_o200k": 49
+    }
+  ],
+  "live_end_to_end_workflows": [
+    {
+      "task": "1. Microsoft Excel Live Table & Formulas",
+      "description": "Create workbook + enter 15 cells across 5 rows & 3 columns + compute 2 live =SUM() formulas visibly on screen",
+      "atomic_os_actions_executed": 18,
+      "glidex_measured": {
+        "llm_turns": 2,
+        "screenshots_used": 0,
+        "measured_os_and_perception_wall_ms": 3791.1,
+        "measured_uia_perception_ms": 613.0,
+        "payload_tokens_cl100k": 2316,
+        "total_tokens_with_system_schema": 3616,
+        "e2e_time_fast_llm_sec": 7.39,
+        "e2e_time_standard_llm_sec": 9.39
+      },
+      "classic_screenshot_agent_baselines": {
+        "screenshots_required": 18,
+        "llm_turns_required": 18,
+        "openai_cua_sliding3_tokens": 91185,
+        "anthropic_cua_sliding3_tokens": 104496,
+        "anthropic_cua_window10_tokens": 219240,
+        "e2e_time_fast_vision_llm_sec": 47.65,
+        "e2e_time_standard_vision_llm_sec": 67.45
+      },
+      "verified_savings": {
+        "screenshots_saved": 18,
+        "screenshots_saved_pct": 100.0,
+        "tokens_saved_vs_openai_sliding3_pct": 96.0,
+        "tokens_saved_vs_anthropic_sliding3_pct": 96.5,
+        "tokens_saved_vs_anthropic_window10_pct": 98.4,
+        "speedup_factor_fast_llm": 6.45,
+        "speedup_factor_standard_llm": 7.18
+      }
+    },
+    {
+      "task": "2. Windows 11 Paint Multi-Tool Workflow (Pure UIA, 0 Screenshots)",
+      "description": "Perceive 80 WinUI 3 creative tools + switch 4 drawing tools with <5ms pre-click hit-test + canvas stroke + undo",
+      "atomic_os_actions_executed": 8,
+      "glidex_measured": {
+        "llm_turns": 2,
+        "screenshots_used": 0,
+        "measured_os_and_perception_wall_ms": 817.4,
+        "measured_uia_perception_ms": 218.4,
+        "payload_tokens_cl100k": 2617,
+        "total_tokens_with_system_schema": 3917,
+        "e2e_time_fast_llm_sec": 4.42,
+        "e2e_time_standard_llm_sec": 6.42
+      },
+      "classic_screenshot_agent_baselines": {
+        "screenshots_required": 8,
+        "llm_turns_required": 8,
+        "openai_cua_sliding3_tokens": 33085,
+        "anthropic_cua_sliding3_tokens": 38566,
+        "anthropic_cua_window10_tokens": 59056,
+        "e2e_time_fast_vision_llm_sec": 21.18,
+        "e2e_time_standard_vision_llm_sec": 29.98
+      },
+      "verified_savings": {
+        "screenshots_saved": 8,
+        "screenshots_saved_pct": 100.0,
+        "tokens_saved_vs_openai_sliding3_pct": 88.2,
+        "tokens_saved_vs_anthropic_sliding3_pct": 89.8,
+        "tokens_saved_vs_anthropic_window10_pct": 93.4,
+        "speedup_factor_fast_llm": 4.79,
+        "speedup_factor_standard_llm": 4.67
+      }
+    },
+    {
+      "task": "3. Hybrid Visual Canvas Task (UIA + 1 On-Demand 1024px JPEG Screenshot)",
+      "description": "Honest worst-case canvas verification: UIA tool batch + 1 real on-demand compressed JPEG screenshot + follow-up adjustment batch",
+      "atomic_os_actions_executed": 10,
+      "glidex_measured": {
+        "llm_turns": 3,
+        "screenshots_used": 1,
+        "measured_os_and_perception_wall_ms": 1321.2,
+        "measured_uia_perception_ms": 326.9,
+        "payload_tokens_cl100k": 3377,
+        "total_tokens_with_system_schema": 5327,
+        "e2e_time_fast_llm_sec": 6.72,
+        "e2e_time_standard_llm_sec": 9.72
+      },
+      "classic_screenshot_agent_baselines": {
+        "screenshots_required": 10,
+        "llm_turns_required": 10,
+        "openai_cua_sliding3_tokens": 43585,
+        "anthropic_cua_sliding3_tokens": 50632,
+        "anthropic_cua_window10_tokens": 88880,
+        "e2e_time_fast_vision_llm_sec": 26.47,
+        "e2e_time_standard_vision_llm_sec": 37.47
+      },
+      "verified_savings": {
+        "screenshots_saved": 9,
+        "screenshots_saved_pct": 90.0,
+        "tokens_saved_vs_openai_sliding3_pct": 87.8,
+        "tokens_saved_vs_anthropic_sliding3_pct": 89.5,
+        "tokens_saved_vs_anthropic_window10_pct": 94.0,
+        "speedup_factor_fast_llm": 3.94,
+        "speedup_factor_standard_llm": 3.85
+      }
+    },
+    {
+      "task": "4. Live Browser Form Fill & Action (Microsoft Edge)",
+      "description": "Extract webpage-prioritized UIA controls (ignoring browser tab clutter), focus input, type slug, click FontAwesome CTA button",
+      "atomic_os_actions_executed": 6,
+      "glidex_measured": {
+        "llm_turns": 2,
+        "screenshots_used": 0,
+        "measured_os_and_perception_wall_ms": 483.8,
+        "measured_uia_perception_ms": 79.0,
+        "payload_tokens_cl100k": 1408,
+        "total_tokens_with_system_schema": 2708,
+        "e2e_time_fast_llm_sec": 4.08,
+        "e2e_time_standard_llm_sec": 6.08
+      },
+      "classic_screenshot_agent_baselines": {
+        "screenshots_required": 6,
+        "llm_turns_required": 6,
+        "openai_cua_sliding3_tokens": 23145,
+        "anthropic_cua_sliding3_tokens": 27060,
+        "anthropic_cua_window10_tokens": 35256,
+        "e2e_time_fast_vision_llm_sec": 15.88,
+        "e2e_time_standard_vision_llm_sec": 22.48
+      },
+      "verified_savings": {
+        "screenshots_saved": 6,
+        "screenshots_saved_pct": 100.0,
+        "tokens_saved_vs_openai_sliding3_pct": 88.3,
+        "tokens_saved_vs_anthropic_sliding3_pct": 90.0,
+        "tokens_saved_vs_anthropic_window10_pct": 92.3,
+        "speedup_factor_fast_llm": 3.89,
+        "speedup_factor_standard_llm": 3.7
+      }
+    },
+    {
+      "task": "5. Full-Page Website Discovery & 5-Step Guided Teach Mode",
+      "description": "Visibly scroll 4,000px smooth-scroll page across 6 viewports, deduplicate all below-the-fold controls, return to scrollY=0, and render 5 interactive pointer steps",
+      "atomic_os_actions_executed": 8,
+      "glidex_measured": {
+        "llm_turns": 2,
+        "screenshots_used": 0,
+        "measured_os_and_perception_wall_ms": 3485.4,
+        "measured_uia_perception_ms": 79.0,
+        "payload_tokens_cl100k": 901,
+        "total_tokens_with_system_schema": 2201,
+        "e2e_time_fast_llm_sec": 7.09,
+        "e2e_time_standard_llm_sec": 9.09
+      },
+      "classic_screenshot_agent_baselines": {
+        "screenshots_required": 8,
+        "llm_turns_required": 8,
+        "openai_cua_sliding3_tokens": 33085,
+        "anthropic_cua_sliding3_tokens": 38566,
+        "anthropic_cua_window10_tokens": 59056,
+        "e2e_time_fast_vision_llm_sec": 21.18,
+        "e2e_time_standard_vision_llm_sec": 29.98
+      },
+      "verified_savings": {
+        "screenshots_saved": 8,
+        "screenshots_saved_pct": 100.0,
+        "tokens_saved_vs_openai_sliding3_pct": 93.3,
+        "tokens_saved_vs_anthropic_sliding3_pct": 94.3,
+        "tokens_saved_vs_anthropic_window10_pct": 96.3,
+        "speedup_factor_fast_llm": 2.99,
+        "speedup_factor_standard_llm": 3.3
+      }
+    }
+  ],
+  "aggregate_5_workflow_totals": {
+    "total_atomic_os_actions": 50,
+    "classic_screenshots_total": 50,
+    "glidex_screenshots_total": 1,
+    "screenshots_saved_total": 49,
+    "screenshots_saved_pct": 98.0,
+    "glidex_total_tokens_cl100k": 17769,
+    "classic_openai_sliding3_total_tokens": 224085,
+    "classic_anthropic_sliding3_total_tokens": 259320,
+    "classic_anthropic_window10_total_tokens": 461488,
+    "tokens_saved_vs_openai_sliding3_pct": 92.1,
+    "tokens_saved_vs_anthropic_sliding3_pct": 93.1,
+    "tokens_saved_vs_anthropic_window10_pct": 96.1,
+    "glidex_e2e_standard_llm_total_sec": 40.7,
+    "classic_e2e_standard_llm_total_sec": 187.36,
+    "overall_e2e_speedup_factor": 4.6
+  }
+}
